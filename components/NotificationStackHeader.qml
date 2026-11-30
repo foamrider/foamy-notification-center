@@ -80,6 +80,7 @@ Item {
     anchors.verticalCenter: parent.verticalCenter
     width: Style.space(root.compact ? 14 : 22)
     height: width
+    clip: true
     Image {
       id: appIcon
       objectName: "notificationAppIcon"
@@ -106,7 +107,8 @@ Item {
       anchors.centerIn: parent
       visible: appIcon.status !== Image.Ready && faviconIcon.status !== Image.Ready
       textFormat: Text.PlainText
-      text: root.group.glyph || root.group.app.charAt(0).toUpperCase()
+      text: root.group.glyph || (root.group.app ? String.fromCodePoint(root.group.app.codePointAt(0)).toUpperCase() : "")
+      maximumLineCount: 1
       color: root.foreground
       font.family: root.fontFamily
       font.pixelSize: FoamyStyle.font.body
@@ -122,6 +124,7 @@ Item {
     textFormat: Text.PlainText
     text: root.group.app === "Unknown app" ? FoamyI18n.t("Unknown app") : (root.group.label || root.group.app)
     elide: Text.ElideRight
+    maximumLineCount: 1
     color: root.foreground
     font.family: root.fontFamily
     font.pixelSize: FoamyStyle.font.body
@@ -143,6 +146,7 @@ Item {
     Text {
       textFormat: Text.PlainText
       text: FoamyI18n.number(root.group.entries.length) + " · " + CenterText.relativeTime(root.group.timestamp, root.now, FoamyI18n.t)
+      maximumLineCount: 1
       color: Util.alpha(root.foreground, 0.65)
       font.family: root.fontFamily
       font.pixelSize: FoamyStyle.font.bodySmall

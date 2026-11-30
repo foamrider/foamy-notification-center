@@ -178,22 +178,36 @@ test('a key in Foamy\'s handled journal before its file arrives is never archive
  // Durable: Foamy trimming its journal while the file stays does not bring it back.
  fs.writeFileSync(handled,'');run('sync');assert.deepEqual(run('list').map(r=>r.summary),['Fresh'])
 })
-test('a first page that fits the viewport (collapsed stacks) still loads the next page',()=>{
+test('a first page that fits the viewport (collapsed stacks) still loads the next page and settles on failed starts',()=>{
+ const {processFixture}=require('./qml-process.cjs')
+ const FoamyNative=require('../kit/node-loader.cjs').load('FoamyNative')
  const panel=fs.readFileSync(path.join(__dirname,'../Panel.qml'),'utf8'),service=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
  const take=(src,name)=>{const start=src.indexOf(`  function ${name}(`);assert.ok(start>=0,name);return src.slice(start,src.indexOf('\n  }',start)+4)}
- const store=vm.createContext({hasMore:false,listLimit:500,pageSize:500,maxItems:1000,loads:0,listProc:{running:false},load(){store.loads++}})
- store.root=store;vm.runInContext(take(service,'loadMore'),store)
+ const store=vm.createContext({
+  FoamyNative,String,helperUnavailable:false,hasMore:true,listLimit:500,pageSize:500,maxItems:1000,
+  loadPending:false,listRevision:0,archiveRevision:0,listLoadCount:0,searchQuery:'',listQuery:'',entriesQuery:'',
+  loadError:'',entries:[],entriesReset(){},reloadArchive:{restarts:0,restart(){this.restarts++}},storeCommand:a=>a
+ })
+ store.root=store
+ for(const name of ['storeUnavailable','listFailed','load','loadMore']) vm.runInContext(take(service,name),store)
+ store.listProc=processFixture(service,'listProc',store,{reloadArchive:store.reloadArchive})
  Object.defineProperty(store,'listing',{get(){return store.listProc.running}})
  // 500 rows of one app collapse to a header and one message: the list sits at its end from the start.
  const ui=vm.createContext({opened:true,list:{atYEnd:true},store});ui.root=ui;vm.runInContext(take(panel,'pageIfAtEnd'),ui)
- // The read is still running when hasMore turns true: nothing yet, one request per read.
- store.listProc.running=true;store.hasMore=true;ui.pageIfAtEnd();assert.equal(store.loads,0)
- // The read ends (onListingChanged) with atYEnd unchanged: the next page loads without any scroll.
- store.listProc.running=false;ui.pageIfAtEnd();assert.equal(store.listLimit,1000);assert.equal(store.loads,1)
- store.listProc.running=true;ui.pageIfAtEnd();store.listProc.running=false;ui.pageIfAtEnd();assert.equal(store.listLimit,1000,'never past maxItems')
+ // First load is in flight: listing is true, so pageIfAtEnd does not jump two pages.
+ store.load();assert.equal(store.listing,true);assert.equal(store.listLoadCount,1)
+ ui.pageIfAtEnd();assert.equal(store.listLimit,500);assert.equal(store.listLoadCount,1)
+ // Read finishes: listing becomes false and pageIfAtEnd advances one page (starting the next read).
+ store.listProc.exit(0,0);assert.equal(store.listing,false)
+ ui.pageIfAtEnd();assert.equal(store.listLimit,1000);assert.equal(store.listLoadCount,2);assert.equal(store.listing,true)
+ // Never advances past maxItems, nor while closed.
+ store.listProc.exit(0,0);ui.pageIfAtEnd();assert.equal(store.listLimit,1000,'never past maxItems')
  ui.opened=false;store.listLimit=500;ui.pageIfAtEnd();assert.equal(store.listLimit,500,'closed: no paging')
- // The panel re-checks when `listing` ends (tests/panel-ui.py, real Panel.qml); it must follow the read process.
- assert.match(service,/readonly property bool listing: listProc\.running/)
+ // A read whose process fails to start (running -> false without exited) settles listing and reports loadError.
+ store.load();store.load();assert.equal(store.listing,true);assert.equal(store.loadPending,true)
+ store.listProc.failStart();assert.equal(store.listing,false)
+ assert.match(store.loadError,/Could not refresh notification history/)
+ assert.equal(store.reloadArchive.restarts,1)
 })
 test('search folds Unicode case like the panel and matches the query literally',t=>{
  const f=fixture(t);f.run('list')
@@ -450,35 +464,49 @@ test('a rewatch after a source directory appears keeps its pruned events',async 
  const pruned=events.filter(e=>e.event==='pruned').flatMap(e=>e.keys)
  assert.deepEqual(pruned,[`${now-8999}-1`],'the dropped Foamy key reaches the service for releaseHistory')
 })
-test('every store process the service launches gets the resolved store environment',()=>{
- const source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
- // Each Process whose command runs the store script (root.script / storeCommand).
- const blocks=source.split(/\n  Process \{/).slice(1).map(b=>b.slice(0,b.indexOf('\n  }')))
- const store=blocks.filter(b=>/id: (removeProc|clearProc|watchProc|listProc|seenProc|markProc)\b/.test(b)||/root\.script|storeCommand/.test(b))
- assert.ok(store.length>=4)
- for(const b of store) assert.match(b,/environment: root\.storeEnvironment/,b.split('\n')[1])
- assert.match(source,/id: markProc\n    environment: root\.storeEnvironment/)
- // Commands are built from values captured when the work was requested.
- assert.match(source,/command: root\.storeCommand\(\["clear", cut\]\)/)
-})
-test('a seen stamp taken while a write runs is written afterwards, not dropped',()=>{
- const source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
- const fn=source.slice(source.indexOf('  function markSeen() {'),source.indexOf('\n  }',source.indexOf('  function markSeen() {'))+4)
+test('storeEnvironment drives the real helper across list, seen, remove and clear, and seen/mark processes settle on failed starts',t=>{
+ const f=fixture(t),source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
+ const {processFixture}=require('./qml-process.cjs')
+ const take=name=>{const start=source.indexOf(`  function ${name}(`);assert.ok(start>=0,name);return source.slice(start,source.indexOf('\n  }',start)+4)}
+ const envStart=source.indexOf('  readonly property var storeEnvironment: {');assert.ok(envStart>=0)
+ const envBody=source.slice(source.indexOf('{',envStart)+1,source.indexOf('\n  }\n',envStart))
+ const foamyDir=path.join(f.dir,'foamy-env'),popups=path.join(foamyDir,'popups'),history=path.join(foamyDir,'history'),handled=path.join(foamyDir,'handled')
+ fs.mkdirSync(popups,{recursive:true});fs.mkdirSync(history,{recursive:true});fs.writeFileSync(handled,'')
+ const envCtx=vm.createContext({keepDays:7,maxItems:2,showPreview:false,sourceKind:'foamy',sourceInfo:{popups,history,handled,state:path.join(foamyDir,'state.json')},String,Quickshell:{env:()=>''}})
+ envCtx.root=envCtx
+ const storeEnv={...process.env,...JSON.parse(JSON.stringify(vm.runInContext('(function(){'+envBody+'})()',envCtx))),NC_STORE:f.store}
+ const now=Date.now()
+ for(const i of [1,2,3]) fs.writeFileSync(path.join(popups,`${now+i}-${i}.json`),JSON.stringify({timestamp:now+i,originalId:i,app:'EnvTest',summary:`row-${i}`}))
+ const runStore=(...args)=>{const r=helper.spawnSync(args,{env:storeEnv,encoding:'utf8',timeout:5000});assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout)}
+ runStore('sync')
+ // NC_MAX_ITEMS=2 and NC_SOURCE=foamy/NC_SRC_DIR from storeEnvironment applied.
+ assert.deepEqual(runStore('list','10','').map(r=>r.summary),['row-3','row-2'])
+ assert.equal(runStore('seen',String(now+2)).seen,now+2)
+ assert.equal(runStore('seen').seen,now+2)
+ assert.equal(runStore('remove',`${now+3}-3`).ok,true)
+ assert.deepEqual(runStore('list','10','').map(r=>r.summary),['row-2'])
+ assert.equal(runStore('clear',String(now+10)).cleared,true)
+ assert.deepEqual(runStore('list','10',''),[])
+
+ // seenProc and markProc settle cleanly on both normal exit and failed start, preserving seenPending.
  let clock=10
- const commands=[],proc={running:false,command:[]}
- const ctx=vm.createContext({Date:{now:()=>clock},String,root:null,markProc:proc,seenPending:''})
- ctx.root=ctx;ctx.storeCommand=a=>a
- Object.defineProperty(proc,'running',{get(){return this._r||false},set(v){this._r=v;if(v)commands.push(this.command[1])}})
- vm.runInContext(fn,ctx)
+ const commands=[]
+ const ctx=vm.createContext({Date:{now:()=>clock},String,helperUnavailable:false,lastSeen:0,seenPending:'',storeCommand:a=>a})
+ ctx.root=ctx
+ for(const name of ['readSeen','markSeen','finishMarkSeen']) vm.runInContext(take(name),ctx)
+ ctx.seenProc=processFixture(source,'seenProc',ctx,{})
+ ctx.markProc=processFixture(source,'markProc',ctx,{})
+ Object.defineProperty(ctx.markProc,'command',{get(){return this._cmd||[]},set(v){this._cmd=Array.from(v);commands.push(this._cmd[1])}})
+ ctx.readSeen();assert.equal(ctx.seenProc.launched,true);ctx.seenProc.failStart();assert.equal(ctx.seenProc.launched,false)
  ctx.markSeen();clock=20;ctx.markSeen()
  assert.deepEqual(commands,['10']);assert.equal(ctx.seenPending,'20')
- const exit=source.slice(source.indexOf('{',source.indexOf('onExited: {',source.indexOf('id: markProc')))+1,source.indexOf('\n    }',source.indexOf('id: markProc')))
- proc._r=false
- const ectx=vm.createContext({root:ctx})
- Object.defineProperty(ectx,'command',{get(){return proc.command},set(v){proc.command=v}})
- Object.defineProperty(ectx,'running',{get(){return proc.running},set(v){proc.running=v}})
- vm.runInContext('(function(){'+exit+'})()',ectx)
+ ctx.markProc.exit(0,0)
  assert.deepEqual(commands,['10','20']);assert.equal(ctx.seenPending,'')
+ ctx.markProc.exit(0,0)
+ // Failed start on markProc drains seenPending once and settles launched=false.
+ clock=30;ctx.markSeen();clock=40;ctx.markSeen()
+ ctx.markProc.failStart();assert.deepEqual(commands,['10','20','30','40']);assert.equal(ctx.markProc.launched,true)
+ ctx.markProc.failStart();assert.equal(ctx.markProc.launched,false);assert.equal(ctx.seenPending,'')
 })
 test('a helper missing for this CPU is reported once, translated, and never restarted',()=>{
  const source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
@@ -553,18 +581,40 @@ test('a flapping watcher backs off; a run that reports in or lasts 30 s restarts
  // Even when its timer fires, the watcher stays stopped.
  ctx.trigger();assert.equal(ctx.watchProc.running,false)
 })
-test('store commands run without a whole-command deadline; the helper bounds only its lock wait, above one step of another store process',()=>{
+test('storeCommand launches the helper without a whole-command timeout wrapper, and concurrent list waits out a slow image step',async t=>{
  const source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
- // A list may migrate a whole archive first: nothing may kill it at a deadline.
- assert.ok(!/storeCall|storeDeadline|"timeout"/.test(source),'a store command under a whole-command deadline')
- for(const call of ['listProc.command = root.storeCommand(["list"','markProc.command = root.storeCommand(["seen"','removeProc.command = storeCommand(["remove"]','command: root.storeCommand(["clear", cut])','command = root.storeCommand(["seen", root.seenPending])','command: root.storeCommand(["watch"])'])
-  assert.ok(source.includes(call),call)
- // One locked step takes in one notification: at most three images (icon, image, preview), each bounded by these deadlines.
- const images=fs.readFileSync(path.join(__dirname,'../native/src/images.rs'),'utf8')
- const step=['READ_DEADLINE','MIME_DEADLINE','CONVERT_DEADLINE'].map(n=>Number(images.match(new RegExp(n+': Duration = Duration::from_secs\\(([0-9]+)\\)'))[1])).reduce((a,b)=>a+b)
- const store=fs.readFileSync(path.join(__dirname,'../native/src/store.rs'),'utf8')
- const wait=Number(store.match(/pub const REQUEST_LOCK_WAIT: Duration = Duration::from_secs\(([0-9]+)\)/)[1])
- assert.ok(wait>3*step,`the request lock wait (${wait} s) must exceed ${3*step} s`)
+ const FoamyNative=require('../kit/node-loader.cjs').load('FoamyNative')
+ const take=name=>{const start=source.indexOf(`  function ${name}(`);assert.ok(start>=0,name);return source.slice(start,source.indexOf('\n  }',start)+4)}
+ const ctx=vm.createContext({FoamyNative,pluginDir:path.resolve(__dirname,'..'),helper:'foamy-notification-center-helper',focusProc:{running:false,launched:false,command:[]}})
+ ctx.root=ctx
+ for(const name of ['storeCommand','runFocusCommand']) vm.runInContext(take(name),ctx)
+ for(const args of [['list','501',''],['remove','1-1'],['clear','1000'],['seen','1000'],['watch']]) {
+  const argv=Array.from(ctx.storeCommand(args))
+  assert.notEqual(argv[0],'timeout',`store command ${args[0]} must not run under a whole-command timeout`)
+  assert.deepEqual(argv.slice(-args.length),args)
+ }
+ ctx.runFocusCommand(['bash','/tmp/helper'])
+ assert.deepEqual(Array.from(ctx.focusProc.command).slice(0,3),['timeout','--kill-after=1s','5s'])
+
+ // A slow image conversion holding the store lock (~400 ms) stays well within
+ // the helper's default request lock wait: a concurrent `list` waits and succeeds.
+ const f=fixture(t),stamp=Date.now(),image=path.join(f.dir,'slow.png'),bin=path.join(f.dir,'bin')
+ const gen=spawnSync('magick',['-size','4x4','xc:blue',image],{encoding:'utf8'})
+ assert.equal(gen.status,0,gen.stderr)
+ fs.mkdirSync(bin)
+ const startedFile=path.join(f.dir,'magick-started')
+ fs.writeFileSync(path.join(bin,'magick'),`#!/bin/sh\ntouch "${startedFile}"\nsleep 0.4\nexec /usr/bin/magick "$@"\n`,{mode:0o755})
+ fs.writeFileSync(path.join(f.source,`${stamp}-1.json`),JSON.stringify({timestamp:stamp,originalId:1,app:'SlowImage',summary:'Converted',image}))
+ const env={...f.env,NC_PREVIEWS:'1',PATH:bin+':'+process.env.PATH}
+ const syncing=helper.spawn(['sync'],{env,stdio:'ignore'})
+ const syncDone=new Promise(resolve=>syncing.on('exit',code=>resolve(code)))
+ const waitStart=Date.now()
+ while(!fs.existsSync(startedFile)){assert.ok(Date.now()-waitStart<3000,'magick wrapper never started');await new Promise(r=>setTimeout(r,20))}
+ const listed=helper.spawnSync(['list','10',''],{env,encoding:'utf8',timeout:8000})
+ assert.equal(await syncDone,0)
+ assert.equal(listed.status,0,listed.stderr||listed.stdout)
+ const rows=JSON.parse(listed.stdout)
+ assert.equal(rows.length,1);assert.equal(rows[0].summary,'Converted');assert.ok(rows[0].image.endsWith('-image.png'))
 })
 test('list, remove and clear answer "notification store is busy" while another holds the store lock, and work once it is free',async t=>{
  const f=fixture(t);f.run('sync')

@@ -11,10 +11,10 @@ Column {
   id: root
   required property var settings
   required property var popupSettings
+  property QtObject centerQueue: null
   property bool popupAvailable: false
   property bool popupInstalled: false
   property bool loading: false
-  property bool saving: false
   // The enclosing FoamySettingsPage, to keep focused fields visible.
   property Item page: null
   signal save(string scope, string key, var value)
@@ -74,7 +74,6 @@ Column {
           required property var modelData
           readonly property string scope: section.modelData.scope
           width: section.width
-          enabled: !root.saving
           sourceComponent: modelData.type === "boolean" ? toggleField : modelData.type === "enum" ? choiceField : numberField
 
           Component {
@@ -96,6 +95,8 @@ Column {
               compact: true
               label: FoamyI18n.t(field.modelData.label)
               value: String(root.current(field.scope, field.modelData.key))
+              queue: field.scope === "center" ? root.centerQueue : null
+              queueKey: field.scope === "center" ? field.modelData.key : ""
               options: field.modelData.options.map(function (option) {
                 return {
                   value: option,
@@ -136,8 +137,7 @@ Column {
               to: field.modelData.max
               stepSize: field.modelData.step || 1
               onCommitted: function (next) {
-                if (Preferences.valid(field.scope, field.modelData.key, next))
-                  root.save(field.scope, field.modelData.key, next)
+                root.save(field.scope, field.modelData.key, next)
               }
               // A failed save leaves `value` as it was: saveFailed() shows the
               // stored value again (keeping a newer draft) and lets the same

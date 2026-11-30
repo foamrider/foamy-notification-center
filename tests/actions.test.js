@@ -5,7 +5,7 @@ const os = require("node:os")
 const path = require("node:path")
 const vm = require("node:vm")
 const test = require("node:test")
-const Model = require("../Model.js")
+const Model = require("./qml-process.cjs").loadJs("Model.js")
 const helper = require("./helper.cjs")
 
 const panel = fs.readFileSync(path.join(__dirname, "../Panel.qml"), "utf8")
@@ -145,10 +145,10 @@ test("only absolute raster paths can reach the fixed opener; click settings stil
 const serviceSource = fs.readFileSync(path.join(__dirname, "../Service.qml"), "utf8")
 function focusService() {
  const state=vm.createContext({focusProc:{running:false},focusEntry:null,focusError:"",invokingDefault:false,openingFile:false,Model,
-  Qt:{resolvedUrl(path){return "file:///plugin/"+path}},omarchyPath:"/omarchy",removed:[],completed:0,console,
+  pluginDir:"/plugin",omarchyPath:"/omarchy",removed:[],completed:0,console,
   remove(key){state.removed.push(key)},focusCompleted(){state.completed++}})
  state.root=state
- for(const name of ["focusNotification","focusSendingApp","finishFocus"]) {
+ for(const name of ["runFocusCommand","focusNotification","focusSendingApp","finishFocus"]) {
   const start=serviceSource.indexOf(`  function ${name}(`)
   vm.runInContext(serviceSource.slice(start,serviceSource.indexOf("\n  }",start)+4),state)
  }
@@ -157,9 +157,9 @@ function focusService() {
 test("live actions skip focus; missing, stock and older daemons use stock focus",()=>{
  for(const output of ["unavailable","Target not found.","Function not found.",""]) {
   const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi"})
-  assert.deepEqual(Array.from(state.focusProc.command),["omarchy-shell","foamy.notifications","invokeDefault","100-1"])
+  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefault","100-1"])
   state.focusProc.running=false;state.finishFocus(0,0,output)
-  assert.deepEqual(Array.from(state.focusProc.command),["bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
+  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
   assert.equal(state.removed.length,0)
   state.focusProc.running=false;state.finishFocus(0,0,"")
   assert.deepEqual(Array.from(state.removed),["100-1"]);assert.equal(state.completed,1)
@@ -181,7 +181,7 @@ test("invalid app identity cannot become a stock focus regex",()=>{
  const state=focusService();state.focusNotification({key:"100-1",app:".*"},false)
  assert.equal(state.focusProc.running,false);assert.ok(state.focusError)
  state.focusNotification({key:"100-1",app:"org.example.App"},false)
- assert.equal(state.focusProc.command[3],"org\\.example\\.App")
+ assert.equal(state.focusProc.command[6],"org\\.example\\.App")
 })
 
 test("a focus command that can't start runs the next fallback, then reports the error",()=>{
@@ -189,10 +189,10 @@ test("a focus command that can't start runs the next fallback, then reports the 
  const state=focusService()
  state.focusProc=processFixture(serviceSource,"focusProc",state,{focusOutput:{text:""}})
  state.focusNotification({key:"100-1",app:"Vivaldi"})
- assert.deepEqual(Array.from(state.focusProc.command),["omarchy-shell","foamy.notifications","invokeDefault","100-1"])
- // No omarchy-shell: no exited(), only running -> false. The stock focus fallback runs.
+ assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefault","100-1"])
+ // No timeout / omarchy-shell: no exited(), only running -> false. The stock focus fallback runs.
  state.focusProc.failStart()
- assert.deepEqual(Array.from(state.focusProc.command),["bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
+ assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
  assert.equal(state.focusProc.launched,true);assert.equal(state.focusError,"")
  // The fallback can't start either: the click says so instead of doing nothing.
  state.focusProc.failStart()
@@ -210,11 +210,11 @@ test("a focus command that can't start runs the next fallback, then reports the 
  assert.equal(state.focusError,"");assert.equal(state.focusEntry,null)
  assert.equal(state.removed.length,0);assert.equal(state.completed,0)
  })
- test("focus helper distinguishes absent windows from failed queries and focus",t=>{
+ test("focus helper distinguishes absent windows from failed queries and focus, and a hung hyprctl is bounded by timeout",t=>{
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),"notification-focus-"))
  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
  fs.mkdirSync(path.join(temp,"bin"))
- fs.writeFileSync(path.join(temp,"hyprctl"),'#!/bin/bash\n[[ ${QUERY_FAIL:-0} == 0 ]] || exit 1\nprintf "%s" "$CLIENTS"\n',{mode:0o755})
+ fs.writeFileSync(path.join(temp,"hyprctl"),'#!/bin/bash\n[[ ${HANG:-0} == 0 ]] || { trap "" TERM; exec sleep 30 </dev/null >/dev/null 2>&1; }\n[[ ${QUERY_FAIL:-0} == 0 ]] || exit 1\nprintf "%s" "$CLIENTS"\n',{mode:0o755})
  fs.writeFileSync(path.join(temp,"bin/omarchy-hyprland-focus-app"),'#!/bin/bash\nexit "${FOCUS_CODE:-0}"\n',{mode:0o755})
  const helper=path.join(__dirname,"../bin/focus-notification-app")
  const run=(clients,extra={})=>spawnSync("bash",[helper,temp,"Background"],{env:{...process.env,PATH:temp+":"+process.env.PATH,CLIENTS:clients,...extra},encoding:"utf8"}).status
@@ -232,6 +232,16 @@ test("a focus command that can't start runs the next fallback, then reports the 
  assert.equal(run(JSON.stringify([{class:"x",initialClass:"org.omarchy.agent",initialTitle:"Background",address:"0x2"}])),0)
  assert.equal(run(JSON.stringify([{class:"x",initialClass:"other",initialTitle:"Background",address:"0x2"}])),3)
  assert.equal(run(clients,{FOCUS_CODE:"1"}),1)
+ // A hung hyprctl that ignores SIGTERM is killed by timeout --kill-after and settles focusProc for retry.
+ const state=focusService()
+ state.pluginDir=path.resolve(__dirname,"..");state.omarchyPath=temp
+ state.focusNotification({key:"100-1",app:"Background"},false)
+ const cmd=Array.from(state.focusProc.command)
+ cmd[2]="0.2s";cmd[1]="--kill-after=0.2s"
+ const hung=spawnSync(cmd[0],cmd.slice(1),{env:{...process.env,PATH:temp+":"+process.env.PATH,HANG:"1"},encoding:"utf8",timeout:3000})
+ assert.notEqual(hung.status,0)
+ state.focusProc.running=false;state.finishFocus(hung.status||137,hung.signal?1:0,hung.stdout)
+ assert.match(state.focusError,/Could not focus the sending app/);assert.equal(state.focusEntry,null)
  })
 
 
@@ -243,7 +253,7 @@ test("live image actions win; expired screenshots use the screenshot editor and 
   assert.equal(live.completed,1); assert.equal(live.removed.length,0)
   const expired = focusService(); expired.focusNotification(row)
   expired.focusProc.running=false; expired.finishFocus(0,0,"unavailable")
-  assert.deepEqual(Array.from(expired.focusProc.command),["bash","/plugin/bin/open-notification-image",program==="omasnap"?"edit-screenshot":"view-image",row.file])
+  assert.deepEqual(Array.from(expired.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/open-notification-image",program==="omasnap"?"edit-screenshot":"view-image",row.file])
   assert.equal(expired.removed.length,0)
   expired.focusProc.running=false; expired.finishFocus(0,0,"")
   assert.deepEqual(Array.from(expired.removed),[row.key]); assert.equal(expired.completed,1)
@@ -253,7 +263,7 @@ test("failed image open retains history for retry, including exit code 3", () =>
  for(const code of [1,3,127]) {
   const state=focusService(); state.focusNotification({key:"100-1",app:"omarchy-action",file:"/tmp/a.png",fileAction:"edit-screenshot"})
   state.focusProc.running=false; state.finishFocus(1,0,"")
-  assert.deepEqual(Array.from(state.focusProc.command),["bash","/plugin/bin/open-notification-image","edit-screenshot","/tmp/a.png"])
+  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/open-notification-image","edit-screenshot","/tmp/a.png"])
   state.focusProc.running=false; state.finishFocus(code,0,"")
   assert.equal(state.removed.length,0); assert.equal(state.completed,0); assert.match(state.focusError,/Could not open the image/)
  }
@@ -283,7 +293,7 @@ test("fixed image launcher preserves spaces, rejects unsafe paths and reports st
  // Only these stubs and the launcher's own tools are on PATH, so an installed
  // omasnap, tensaku-edit or xdg-open is never chosen (or started).
  const bin=path.join(temp,"bin");fs.mkdirSync(bin)
- for(const name of ["jq","sleep"]) fs.symlinkSync("/usr/bin/"+name,path.join(bin,name))
+ for(const name of ["jq","sleep","setsid"]) fs.symlinkSync("/usr/bin/"+name,path.join(bin,name))
  for(const program of ["omasnap","xdg-open"]) fs.writeFileSync(path.join(bin,program),'#!/bin/bash\nprintf "%s" "$1" > "$MARKER"\nexit "${OPEN_CODE:-0}"\n',{mode:0o755})
  const helper=path.join(__dirname,"../bin/open-notification-image")
  const run=(intent,image,extra={})=>spawnSync("/usr/bin/bash",[helper,intent,image],{env:{...process.env,PATH:bin,MARKER:marker,...extra},encoding:"utf8",timeout:2000})
@@ -312,12 +322,14 @@ test("fixed image launcher preserves spaces, rejects unsafe paths and reports st
   return pid
  }
  try {
-  const result=spawnSync("/usr/bin/bash",[helper,"edit-screenshot",file],{env:{...process.env,PATH:bin,PIDFILE:pidFile},encoding:"utf8",timeout:5000})
+  const result=spawnSync("/usr/bin/bash",[helper,"edit-screenshot",file],{env:{...process.env,PATH:bin,PIDFILE:pidFile},encoding:"utf8",timeout:5000,detached:true})
   assert.equal(result.error,undefined);assert.equal(result.signal,null);assert.equal(result.status,0,result.stderr)
-  // The editor still runs, detached from the launcher (it may write its pid
-  // only after the launcher returned, so wait for the file).
+  // The editor still runs in its own session: killing the timed launcher's
+  // process group (`timeout --kill-after=1s 5s`) must not kill the opened viewer.
   while(!fs.existsSync(pidFile)&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20))
   assert.ok(fs.existsSync(pidFile),"the editor never started")
+  try { process.kill(-result.pid,"SIGKILL") } catch(error) { if(error.code!=="ESRCH") throw error }
+  await new Promise(resolve=>setTimeout(resolve,30))
   process.kill(editorPid(),0)
  } finally {
   // Stop the stub editor before the temporary directory goes, also when an
@@ -339,7 +351,7 @@ test('Omasnap screenshot vectors become a fixed intent and opener falls back in 
  }
  f.run('sync');assert.equal(f.run('list').filter(row=>row.fileAction==='edit-screenshot').length,2)
  const bin=path.join(f.temp,'bin');fs.mkdirSync(bin)
- for(const name of ['jq','sleep']) fs.symlinkSync('/usr/bin/'+name,path.join(bin,name))
+ for(const name of ['jq','sleep','setsid']) fs.symlinkSync('/usr/bin/'+name,path.join(bin,name))
  for(const name of ['omasnap','tensaku-edit','xdg-open']) fs.writeFileSync(path.join(bin,name),'#!/bin/bash\nprintf "%s" "'+name+'" > "$MARKER"\n',{mode:0o755})
  const marker=path.join(f.temp,'marker'),helper=path.join(__dirname,'../bin/open-notification-image')
  for(const name of ['omasnap','tensaku-edit','xdg-open']) {

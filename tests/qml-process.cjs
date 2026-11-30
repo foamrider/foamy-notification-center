@@ -6,7 +6,23 @@
 //
 //   const proc = processFixture(source, "dndProc", state, {dndOutput: {text: ""}})
 //   state.dndProc = proc; state.toggleDnd(); proc.exit(0, 0); proc.failStart()
+const fs = require("node:fs")
+const path = require("node:path")
 const vm = require("node:vm")
+
+function loadJs(name) {
+  const file = path.resolve(__dirname, "..", name)
+  let source = fs.readFileSync(file, "utf8")
+  const deps = []
+  source = source.replace(/^\s*\.pragma\s+library\s*$/gm, "").replace(/^\s*\.import\s+"([^"]+)"\s+as\s+(\w+)\s*$/gm, (_, dep, alias) => {
+    deps.push([alias, loadJs(path.relative(path.resolve(__dirname, ".."), path.resolve(path.dirname(file), dep)))])
+    return ""
+  })
+  const mod = { exports: {} }
+  const fn = new Function("module", "exports", ...deps.map(d => d[0]), source)
+  fn(mod, mod.exports, ...deps.map(d => d[1]))
+  return mod.exports
+}
 
 function block(source, id) {
   const start = source.indexOf(`    id: ${id}\n`)
@@ -46,4 +62,4 @@ function processFixture(source, id, root, props) {
   return proc
 }
 
-module.exports = {block, handler, processFixture}
+module.exports = {block, handler, loadJs, processFixture}

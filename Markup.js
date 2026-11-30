@@ -49,6 +49,53 @@ function escapeAll(text) {
   return String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
+function isAnchorOpen(s, at) {
+  if (s.slice(at, at + 4) !== "&lt;") return false
+  var c = s.charCodeAt(at + 4)
+  return (c === 97 || c === 65) && /\s/.test(s.charAt(at + 5))
+}
+
+function isAnchorClose(s, at) {
+  if (s.slice(at, at + 5) !== "&lt;/") return false
+  var c = s.charCodeAt(at + 5)
+  return (c === 97 || c === 65) && s.slice(at + 6, at + 10) === "&gt;"
+}
+
+// Single-pass O(N) anchor label extraction: never crosses `&gt;` inside an
+// opening `<a ...>` tag and never backtracks across unclosed `<a` runs.
+function unescapeAnchors(s) {
+  var out = [], emitFrom = 0, openStart = -1, openEnd = -1, nextGt = -2, pos = 0
+  while (pos < s.length) {
+    var lt = s.indexOf("&lt;", pos)
+    if (lt < 0) break
+    if (isAnchorOpen(s, lt)) {
+      if (lt > emitFrom) out.push(s.slice(emitFrom, lt))
+      emitFrom = lt
+      if (nextGt < lt + 6) {
+        if (nextGt === -1) { openStart = -1; break }
+        nextGt = s.indexOf("&gt;", lt + 6)
+        if (nextGt < 0) { openStart = -1; break }
+      }
+      openStart = lt
+      openEnd = nextGt + 4
+      pos = lt + 6
+    } else if (isAnchorClose(s, lt)) {
+      if (openStart >= 0 && lt >= openEnd) {
+        out.push(s.slice(openEnd, lt))
+        emitFrom = lt + 10
+      }
+      openStart = -1
+      openEnd = -1
+      pos = lt + 10
+    } else {
+      pos = lt + 4
+    }
+  }
+  if (emitFrom === 0) return s
+  if (emitFrom < s.length) out.push(s.slice(emitFrom))
+  return out.join("")
+}
+
 // Put back only the allowed tags, attribute-free. Anchors keep their label.
 function unescapeAllowed(text) {
   var out = text
@@ -58,8 +105,7 @@ function unescapeAllowed(text) {
     out = out.replace(new RegExp("&lt;/" + tag + "&gt;", "gi"), "</" + tag + ">")
   }
   out = out.replace(/&lt;br\s*\/?&gt;/gi, "<br/>")
-  out = out.replace(/&lt;a\s[^]*?&gt;([^]*?)&lt;\/a&gt;/gi, "$1")
-  return out
+  return unescapeAnchors(out)
 }
 
 // The body as Text.StyledText draws it: the permitted subset, newlines kept.

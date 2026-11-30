@@ -11,7 +11,6 @@ import "." as Plugin
 import "Model.js" as Model
 import "BrowserIdentity.js" as BrowserIdentity
 import "Preferences.js" as Preferences
-import "kit/FoamyPrefs.js" as Prefs
 import "components"
 import "kit"
 
@@ -65,22 +64,37 @@ Ui.Panel {
 
   // ----------------------------------------------------------------- settings
 
+  FoamyPrefsQueue {
+    id: prefs
+    bar: root.bar
+    moduleName: root.moduleName
+    fields: Preferences.centerFields
+    settings: root.settings
+    onSaved: {
+      root.peerSaveError = ""
+      root.peerLastFailed = null
+    }
+    onFailed: function (key, value) {
+      root.preferenceFailed("center", key, value)
+    }
+  }
+
   readonly property int panelWidth: setting("panelWidth", 420)
   readonly property int listHeight: setting("listHeight", 0)
   readonly property string badge: setting("badge", "Dot")
-  readonly property int keepDays: setting("keepDays", 30)
-  readonly property int maxItems: setting("maxItems", 1000)
+  readonly property int keepDays: prefs.value("keepDays")
+  readonly property int maxItems: prefs.value("maxItems")
   readonly property string clickAction: setting("clickAction", "Auto")
-  readonly property bool compact: setting("compact", false)
-  readonly property bool useBrowserFavicons: setting("useBrowserFavicons", true)
-  readonly property string browserGrouping: setting("browserGrouping", "browser")
+  readonly property bool compact: prefs.value("compact")
+  readonly property bool useBrowserFavicons: prefs.value("useBrowserFavicons")
+  readonly property string browserGrouping: prefs.value("browserGrouping")
   onBrowserGroupingChanged: {
     expandedGroups = ({})
     rebuild()
   }
   onUseBrowserFaviconsChanged: rebuild()
   readonly property bool showBody: setting("showBody", true)
-  readonly property bool showPreview: setting("showPreview", true)
+  readonly property bool showPreview: prefs.value("showPreview")
 
   // ------------------------------------------------------------- the service
   //
@@ -96,8 +110,9 @@ Ui.Panel {
   }
 
   property bool editingSettings: false
-  property string settingsError: ""
   property var popupSettings: ({})
+  property var popupPending: ({})
+  readonly property var effectivePopupSettings: Object.assign({}, popupSettings, popupPending)
   property bool popupSettingsAvailable: false
   property bool popupSettingsLoading: false
   readonly property bool popupPluginInstalled: {
@@ -105,17 +120,40 @@ Ui.Panel {
     // Use the host's manifest registry so a stale settings entry cannot imply installation.
     return registry && registry.installedPlugins ? !!registry.installedPlugins["foamy.notifications"] : popupSettingsAvailable
   }
-  property var pendingPreferences: ({})
-  property var preferenceActive: null
-  // Foamy Notifications owns its settings: read and saved over its IPC.
+  // Foamy Notifications owns its settings: read and saved over its IPC, guarded
+  // by a generation counter so stale peer replies cannot overwrite newer edits.
+  property int popupGeneration: 0
+  property var pendingPopupPreferences: ({})
+  property var activePopupSave: null
   property bool awaitingPeerSave: false
+  property string peerSaveError: ""
+  property var peerLastFailed: null
+  readonly property bool saving: prefs.saving || activePopupSave !== null
+  readonly property var preferenceActive: prefs.current || activePopupSave
+  readonly property string settingsError: prefs.error ? tr(prefs.error) : peerSaveError ? tr(peerSaveError) : ""
+  readonly property bool canRetrySettings: !saving && !prefs.busy && Object.keys(pendingPopupPreferences).length === 0 && (prefs.canRetry || peerLastFailed !== null)
+
+  function retrySettingsSave() {
+    if (prefs.canRetry) {
+      prefs.retry()
+      return
+    }
+    if (!peerLastFailed)
+      return
+    var retry = peerLastFailed
+    peerLastFailed = null
+    savePreference("popups", retry.key, retry.value)
+  }
 
   function openSettings() {
     if (header)
       header.closeMenu()
     endSearch()
     editingSettings = true
-    settingsError = ""
+    prefs.error = ""
+    prefs.lastFailed = null
+    peerSaveError = ""
+    peerLastFailed = null
     reloadPopupPreferences()
     if (settingsPane)
       settingsPane.resetScroll()
@@ -131,24 +169,7 @@ Ui.Panel {
         root.keyCatcher.forceActiveFocus()
     })
   }
-  function reloadPopupPreferences() {
-    if (!editingSettings || popupSettingsLoading || preferenceActive !== null || !store)
-      return
-    popupSettingsLoading = true
-    peer.call("foamy.notifications", "preferences", [], function (ok, output) {
-      try {
-        if (!ok)
-          throw Error("Foamy Notifications is not answering")
-        root.applyPopupPreferences(output)
-      } catch (error) {
-        root.popupSettingsAvailable = false
-        root.popupSettings = ({})
-      }
-      root.popupSettingsLoading = false
-      Qt.callLater(root.flushPreferences)
-    })
-  }
-  function applyPopupPreferences(raw) {
+  function parsePopupPreferences(raw) {
     var result = JSON.parse(raw)
     if (!result || !result.settings || typeof result.settings !== "object")
       throw Error("Invalid settings response")
@@ -160,114 +181,162 @@ Ui.Panel {
     })
     if (result.settings.browserGrouping === "none")
       values.groupDuplicates = false
+    return {
+      settings: values,
+      saving: !!result.saving,
+      saveError: String(result.saveError || "")
+    }
+  }
+  function applyPopupPreferences(raw) {
+    var parsed = parsePopupPreferences(raw)
     popupSettingsAvailable = true
-    popupSettings = values
-    return result
+    popupSettings = parsed.settings
+    return parsed
+  }
+  function reloadPopupPreferences() {
+    if (!editingSettings || popupSettingsLoading || activePopupSave !== null || Object.keys(pendingPopupPreferences).length > 0 || !store)
+      return
+    var gen = popupGeneration
+    popupSettingsLoading = true
+    peer.call("foamy.notifications", "preferences", [], function (ok, output) {
+      root.popupSettingsLoading = false
+      if (gen !== root.popupGeneration || root.activePopupSave !== null || Object.keys(root.pendingPopupPreferences).length > 0) {
+        Qt.callLater(root.flushPopupPreferences)
+        return
+      }
+      try {
+        if (!ok)
+          throw Error("Foamy Notifications is not answering")
+        root.applyPopupPreferences(output)
+      } catch (error) {
+        root.popupSettingsAvailable = false
+        root.popupSettings = ({})
+      }
+      Qt.callLater(root.flushPopupPreferences)
+    })
   }
   function savePreference(scope, key, value) {
-    if (!Preferences.valid(scope, key, value)) {
-      settingsError = tr("Invalid setting.")
+    if (scope === "center") {
+      peerSaveError = ""
+      peerLastFailed = null
+      prefs.save(key, value)
       return
     }
-    settingsError = ""
-    // Serialize edits; collapse queued edits to the same key.
-    pendingPreferences[scope + ":" + key] = {
-      scope: scope,
+    if (!Preferences.valid("popups", key, value)) {
+      peerSaveError = "Invalid setting."
+      preferenceFailed("popups", key, value)
+      return
+    }
+    prefs.error = ""
+    prefs.lastFailed = null
+    peerSaveError = ""
+    peerLastFailed = null
+    popupGeneration++
+    var overlay = Object.assign({}, popupPending)
+    overlay[key] = value
+    popupPending = overlay
+    var queued = Object.assign({}, pendingPopupPreferences)
+    queued[key] = {
+      scope: "popups",
       key: key,
       value: value
     }
-    flushPreferences()
+    pendingPopupPreferences = queued
+    flushPopupPreferences()
   }
-  function flushPreferences() {
-    if (preferenceActive !== null || popupSettingsLoading)
+  function flushPopupPreferences() {
+    if (activePopupSave !== null || popupSettingsLoading)
       return
-    var keys = Object.keys(pendingPreferences)
+    var keys = Object.keys(pendingPopupPreferences)
     if (!keys.length)
       return
-    var next = pendingPreferences[keys[0]]
-    delete pendingPreferences[keys[0]]
-    preferenceActive = next
-    if (next.scope === "popups") {
-      // Leading space: on FoamyPeerIpc's CLI path `qs ipc` would split a JSON
-      // array argument into a list (or read a negative number as an option).
-      peer.call("foamy.notifications", "setPreference", [next.key, " " + JSON.stringify(next.value)], function (ok, output) {
-        if (ok && String(output).trim() === "saving")
-          root.awaitingPeerSave = true
-        else
-          root.finishPreference(false)
-      })
-      return
+    var next = pendingPopupPreferences[keys[0]]
+    var rest = Object.assign({}, pendingPopupPreferences)
+    delete rest[keys[0]]
+    pendingPopupPreferences = rest
+    var gen = ++popupGeneration
+    activePopupSave = {
+      scope: "popups",
+      key: next.key,
+      value: next.value,
+      gen: gen
     }
-    var result = Prefs.save(root.bar, root.moduleName, Preferences.centerFields, root.settings, next.key, next.value)
-    if (!result.ok) {
-      finishPreference(false)
-      return
-    }
-    // Under coreutils timeout (its own process group), so a hung save is
-    // killed whole, wrapper and children, before the 5 s watchdog below and
-    // can't write a rolled-back value later.
-    if (result.command.length) {
-      preferencesSave.command = Prefs.bounded(result.command, 4000)
-      preferencesSave.running = true
-    } else
-      finishPreference(true)
+    // Leading space: on FoamyPeerIpc's CLI path `qs ipc` would split a JSON
+    // array argument into a list (or read a negative number as an option).
+    peer.call("foamy.notifications", "setPreference", [next.key, " " + JSON.stringify(next.value)], function (ok, output) {
+      if (!root.activePopupSave || root.activePopupSave.gen !== gen)
+        return
+      if (ok && String(output).trim() === "saving")
+        root.awaitingPeerSave = true
+      else
+        root.finishPopupPreference(gen, false, null)
+    })
   }
   // A failed save: the field shows the stored value again and accepts the same
   // number as a fresh attempt ("Try again" must be able to retry it).
   signal preferenceFailed(string scope, string key, var value)
-  function finishPreference(ok) {
-    if (!preferenceActive)
+  function finishPopupPreference(gen, ok, nextSettings) {
+    if (!activePopupSave || activePopupSave.gen !== gen)
       return
-    if (!ok) {
-      settingsError = tr("Could not save settings. Try again.")
-      console.warn("Foamy Notification Center: settings save failed for", preferenceActive.scope, preferenceActive.key)
-      preferenceFailed(preferenceActive.scope, preferenceActive.key, preferenceActive.value)
-    }
-    preferenceActive = null
+    var done = activePopupSave
+    popupGeneration++
+    activePopupSave = null
     awaitingPeerSave = false
+    if (nextSettings) {
+      popupSettingsAvailable = true
+      popupSettings = nextSettings
+    }
+    if (!Object.prototype.hasOwnProperty.call(pendingPopupPreferences, done.key)) {
+      let overlay = Object.assign({}, popupPending)
+      delete overlay[done.key]
+      popupPending = overlay
+    }
+    if (!ok) {
+      peerSaveError = "Could not save settings. Try again."
+      peerLastFailed = {
+        key: done.key,
+        value: done.value
+      }
+      console.warn("Foamy Notification Center: settings save failed for popups", done.key)
+      preferenceFailed("popups", done.key, done.value)
+    }
     Qt.callLater(function () {
-      root.flushPreferences()
+      root.flushPopupPreferences()
       root.reloadPopupPreferences()
     })
   }
   Connections {
     target: root.store
     function onPeerPreferencesChanged() {
-      if (!root.awaitingPeerSave) {
+      if (!root.awaitingPeerSave || !root.activePopupSave) {
         root.reloadPopupPreferences()
         return
       }
+      var gen = root.activePopupSave.gen
       peer.call("foamy.notifications", "preferences", [], function (ok, output) {
-        var result = null
-        try {
-          result = ok ? root.applyPopupPreferences(output) : null
-        } catch (e) {
-          result = null
-        }
-        if (result && result.saving)
+        if (!root.activePopupSave || root.activePopupSave.gen !== gen)
           return
-        root.finishPreference(!!result && !result.saveError)
+        var parsed = null
+        try {
+          parsed = ok ? root.parsePopupPreferences(output) : null
+        } catch (e) {
+          parsed = null
+        }
+        if (parsed && parsed.saving)
+          return
+        root.finishPopupPreference(gen, !!parsed && !parsed.saveError, parsed ? parsed.settings : null)
       })
     }
   }
   FoamyPeerIpc {
     id: peer
   }
-  Process {
-    id: preferencesSave
-    stdout: StdioCollector {}
-    onExited: function (code, status) {
-      root.finishPreference(code === 0 && status === 0)
-    }
-  }
   Timer {
     interval: 5000
-    running: root.preferenceActive !== null
+    running: root.activePopupSave !== null
     onTriggered: {
-      if (preferencesSave.running)
-        preferencesSave.signal(9)
-      else
-        root.finishPreference(false)
+      if (root.activePopupSave)
+        root.finishPopupPreference(root.activePopupSave.gen, false, null)
     }
   }
   FileView {
@@ -442,6 +511,9 @@ Ui.Panel {
   property bool rowsDirty: true
   property var rows: []
   property var expandedGroups: ({})
+  FoamyCursor {
+    id: cursor
+  }
   property int cursorIndex: -1
   // The single cursor: list rows, or the header's ⋯ button (Settings is in its
   // menu) above row 0. While searching, the search field covers that button
@@ -802,7 +874,9 @@ Ui.Panel {
         onTabRequested: function (direction) {
           root.switchPanel(direction)
         }
-        onTextKey: function (text) {
+        onTextKey: function (text, modifiers) {
+          if (!cursor.plain(modifiers))
+            return
           // "/" searches, "s" opens Settings and 1–9 press the cursor row's
           // buttons; no other key starts anything, so the panel never swallows
           // what you were typing underneath.
@@ -1159,19 +1233,20 @@ Ui.Panel {
           width: parent.width
           height: Math.min(implicitHeight, Math.max(Style.space(100), popup.usableCardHeight - popup.verticalContentInset))
           maxHeight: Math.max(Style.space(100), popup.usableCardHeight - popup.verticalContentInset)
-          saving: root.preferenceActive !== null
+          saving: root.saving
           error: root.settingsError
-          retryable: false
+          retryable: root.canRetrySettings
+          onRetry: root.retrySettingsSave()
           onBack: root.closeSettings()
           SettingsPane {
             id: settingsFields
             width: parent.width
-            settings: root.settings
-            popupSettings: root.popupSettings
+            settings: prefs.effectiveSettings
+            popupSettings: root.effectivePopupSettings
+            centerQueue: prefs
             popupInstalled: root.popupPluginInstalled
             popupAvailable: root.popupPluginInstalled && root.popupSettingsAvailable
             loading: root.popupSettingsLoading
-            saving: root.preferenceActive !== null
             page: settingsPane
             onSave: function (scope, key, value) {
               root.savePreference(scope, key, value)

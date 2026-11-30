@@ -77,6 +77,7 @@ ShellRoot {
     f.field.forceActiveFocus()
     keyClick(Qt.Key_End); keyClick(Qt.Key_Backspace); keyClick(Qt.Key_Backspace); keyClick(Qt.Key_9)
     keyClick(Qt.Key_Return)
+    check(f.enabled && f.field.inputActiveFocus, "committing never disables settings controls or drops focus")
     f.field.focus = false
     same(pane.saved, ["center:keepDays=9"], "Enter and focus-out save the number once")
    }

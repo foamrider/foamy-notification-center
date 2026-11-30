@@ -76,6 +76,8 @@ Item {
   property int listRevision: 0
   property int listLoadCount: 0
   property string removalError: ""
+  readonly property int removeBatchSize: 200
+  readonly property int removeQueueLimit: 20000
   property var pendingRemovalKeys: []
   property var activeRemovalKeys: []
 
@@ -239,6 +241,12 @@ Item {
   property bool openingFile: false
   signal focusCompleted
 
+  function runFocusCommand(argv) {
+    focusProc.command = ["timeout", "--kill-after=1s", "5s"].concat(argv)
+    focusProc.launched = true
+    focusProc.running = true
+  }
+
   function focusNotification(row, useDefault) {
     if (focusProc.running || !row || !/^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$/.test(String(row.key)))
       return
@@ -251,9 +259,7 @@ Item {
     }
     invokingDefault = true
     // Probe the running daemon, not an installed plugin that may be disabled.
-    focusProc.command = ["omarchy-shell", "foamy.notifications", "invokeDefault", String(row.key)]
-    focusProc.launched = true
-    focusProc.running = true
+    runFocusCommand(["omarchy-shell", "foamy.notifications", "invokeDefault", String(row.key)])
   }
 
   function focusSendingApp() {
@@ -265,10 +271,7 @@ Item {
       return
     }
     var directory = root.omarchyPath || Quickshell.env("OMARCHY_PATH")
-    var helper = decodeURIComponent(Qt.resolvedUrl("bin/focus-notification-app").toString().replace(/^file:\/\//, ""))
-    focusProc.command = ["bash", helper, directory, focusEntry.app.replace(/\./g, "\\.")]
-    focusProc.launched = true
-    focusProc.running = true
+    runFocusCommand(["bash", root.pluginDir + "/bin/focus-notification-app", directory, focusEntry.app.replace(/\./g, "\\.")])
   }
 
   function finishFocus(exitCode, exitStatus, output) {
@@ -286,10 +289,7 @@ Item {
         if (command) {
           invokingDefault = false
           openingFile = true
-          var helper = decodeURIComponent(Qt.resolvedUrl("bin/open-notification-image").toString().replace(/^file:\/\//, ""))
-          focusProc.command = ["bash", helper, command[0] === "omasnap" ? "edit-screenshot" : "view-image", command[1]]
-          focusProc.launched = true
-          focusProc.running = true
+          runFocusCommand(["bash", root.pluginDir + "/bin/open-notification-image", command[0] === "omasnap" ? "edit-screenshot" : "view-image", command[1]])
         } else
           focusSendingApp()
         return
@@ -324,6 +324,8 @@ Item {
     }
     stderr: StdioCollector {}
     onExited: function (exitCode, exitStatus) {
+      if (!launched)
+        return
       launched = false
       root.finishFocus(exitCode, exitStatus, focusOutput.text)
     }
@@ -381,6 +383,7 @@ Item {
     listLoadCount++
     // One row past the page says whether there is more.
     listProc.command = root.storeCommand(["list", String(root.listLimit + 1), root.listQuery])
+    listProc.launched = true
     listProc.running = true
   }
 
@@ -388,6 +391,7 @@ Item {
     if (seenProc.running || root.helperUnavailable)
       return
     seenProc.command = root.storeCommand(["seen"])
+    seenProc.launched = true
     seenProc.running = true
   }
 
@@ -404,6 +408,7 @@ Item {
       return
     }
     markProc.command = root.storeCommand(["seen", String(stamp)])
+    markProc.launched = true
     markProc.running = true
   }
 
@@ -420,6 +425,8 @@ Item {
       var key = String(keys[i] || "")
       if (!key || removedKeys[key])
         continue
+      if (queued.length >= removeQueueLimit)
+        break
       removedKeys[key] = true
       if (handledByPeer)
         quietRemovalKeys[key] = true
@@ -438,36 +445,58 @@ Item {
   function startRemoval() {
     if (removeProc.running || pendingRemovalKeys.length === 0 || root.helperUnavailable)
       return
-    activeRemovalKeys = pendingRemovalKeys
-    pendingRemovalKeys = []
+    activeRemovalKeys = pendingRemovalKeys.slice(0, removeBatchSize)
+    pendingRemovalKeys = pendingRemovalKeys.slice(removeBatchSize)
     removalError = ""
     removeProc.command = storeCommand(["remove"].concat(activeRemovalKeys))
+    removeProc.launched = true
     removeProc.running = true
+  }
+
+  function finishRemoval(exitCode, exitStatus) {
+    var i, j, p
+    if (exitCode !== 0 || exitStatus !== 0) {
+      // Release failed tombstones so a reload can restore entries for a retry.
+      for (i = 0; i < activeRemovalKeys.length; i++)
+        delete removedKeys[activeRemovalKeys[i]]
+      if (storeUnavailable(exitCode)) {
+        for (p = 0; p < pendingRemovalKeys.length; p++) {
+          delete removedKeys[pendingRemovalKeys[p]]
+          delete quietRemovalKeys[pendingRemovalKeys[p]]
+        }
+        pendingRemovalKeys = []
+        removalError = FoamyNative.UNAVAILABLE_TEXT
+      } else {
+        removalError = "Could not dismiss notifications. Try again."
+        console.warn("Notification dismissal failed:", removeErrors.text)
+        load()
+      }
+    } else {
+      releaseNotificationActions(activeRemovalKeys.filter(function (key) {
+        return !quietRemovalKeys[key]
+      }))
+    }
+    for (j = 0; j < activeRemovalKeys.length; j++)
+      delete quietRemovalKeys[activeRemovalKeys[j]]
+    activeRemovalKeys = []
+    startRemoval()
   }
 
   Process {
     id: removeProc
+    property bool launched: false
     // The resolved source (tombstone source tag) and limits, like every store process.
     environment: root.storeEnvironment
     stderr: StdioCollector {
       id: removeErrors
     }
     onExited: function (exitCode, exitStatus) {
-      if (exitCode !== 0 || exitStatus !== 0) {
-        // Release failed tombstones so a reload can restore entries for a retry.
-        for (var i = 0; i < root.activeRemovalKeys.length; i++)
-          delete root.removedKeys[root.activeRemovalKeys[i]]
-        root.removalError = root.storeUnavailable(exitCode) ? FoamyNative.UNAVAILABLE_TEXT : "Could not dismiss notifications. Try again."
-        console.warn("Notification dismissal failed:", removeErrors.text)
-        root.load()
-      } else
-        root.releaseNotificationActions(root.activeRemovalKeys.filter(function (key) {
-          return !root.quietRemovalKeys[key]
-        }))
-      for (var j = 0; j < root.activeRemovalKeys.length; j++)
-        delete root.quietRemovalKeys[root.activeRemovalKeys[j]]
-      root.activeRemovalKeys = []
-      root.startRemoval()
+      launched = false
+      root.finishRemoval(exitCode, exitStatus)
+    }
+    onRunningChanged: if (!running && launched) {
+      launched = false
+      root.finishRemoval(1, 0)
     }
   }
 
@@ -720,32 +749,43 @@ Item {
       return
     }
     clearProc.cut = cut
+    clearProc.command = root.storeCommand(["clear", cut])
+    clearProc.launched = true
     clearProc.running = true
   }
   property string clearPendingCut: ""
+  function finishClear(code, status) {
+    if (code === 0 && status === 0) {
+      if (foamySource)
+        releaseBefore(clearProc.cut)
+    } else if (storeUnavailable(code)) {
+      removalError = FoamyNative.UNAVAILABLE_TEXT
+      clearPendingCut = ""
+      return
+    } else
+      removalError = "Could not clear notifications. Try again."
+    if (clearPendingCut) {
+      clearProc.cut = clearPendingCut
+      clearPendingCut = ""
+      clearProc.command = storeCommand(["clear", clearProc.cut])
+      clearProc.launched = true
+      clearProc.running = true
+      return
+    }
+    load()
+  }
   Process {
     id: clearProc
+    property bool launched: false
     property string cut: ""
-    // The cutoff captured at the click goes to the script and to Foamy alike.
-    command: root.storeCommand(["clear", cut])
     environment: root.storeEnvironment
     onExited: function (code, status) {
-      if (code === 0 && status === 0) {
-        if (root.foamySource)
-          root.releaseBefore(cut)
-      } else if (root.storeUnavailable(code)) {
-        root.removalError = FoamyNative.UNAVAILABLE_TEXT
-        root.clearPendingCut = ""
-        return
-      } else
-        root.removalError = "Could not clear notifications. Try again."
-      if (root.clearPendingCut) {
-        cut = root.clearPendingCut
-        root.clearPendingCut = ""
-        running = true
-        return
-      }
-      root.load()
+      launched = false
+      root.finishClear(code, status)
+    }
+    onRunningChanged: if (!running && launched) {
+      launched = false
+      root.finishClear(1, 0)
     }
   }
 
@@ -932,12 +972,20 @@ Item {
 
   Process {
     id: listProc
+    property bool launched: false
     environment: root.storeEnvironment
     onExited: function (exitCode, exitStatus) {
+      launched = false
       if (root.storeUnavailable(exitCode))
         return
       if (exitCode !== 0 || exitStatus !== 0)
         root.listFailed("Could not refresh notification history. Reopen the center to retry.")
+      if (root.loadPending)
+        reloadArchive.restart()
+    }
+    onRunningChanged: if (!running && launched) {
+      launched = false
+      root.listFailed("Could not refresh notification history. Reopen the center to retry.")
       if (root.loadPending)
         reloadArchive.restart()
     }
@@ -979,7 +1027,11 @@ Item {
 
   Process {
     id: seenProc
+    property bool launched: false
     environment: root.storeEnvironment
+    onExited: launched = false
+    onRunningChanged: if (!running && launched)
+      launched = false
     stdout: StdioCollector {
       onStreamFinished: {
         try {
@@ -991,15 +1043,26 @@ Item {
     }
   }
 
+  function finishMarkSeen() {
+    if (!root.seenPending)
+      return
+    markProc.command = root.storeCommand(["seen", root.seenPending])
+    root.seenPending = ""
+    markProc.launched = true
+    markProc.running = true
+  }
+
   Process {
     id: markProc
+    property bool launched: false
     environment: root.storeEnvironment
     onExited: {
-      if (!root.seenPending)
-        return
-      command = root.storeCommand(["seen", root.seenPending])
-      root.seenPending = ""
-      running = true
+      launched = false
+      root.finishMarkSeen()
+    }
+    onRunningChanged: if (!running && launched) {
+      launched = false
+      root.finishMarkSeen()
     }
   }
 
@@ -1055,8 +1118,11 @@ Item {
     }
   }
 
+  readonly property bool testIpcEnabled: Quickshell.env("FOAMY_NOTIFICATION_CENTER_TEST_IPC") === "1"
+
   FoamyIpc {
     target: "foamy.notification-center.test"
+    enabled: root.testIpcEnabled
 
     function seed(count: int): string {
       Quickshell.execDetached(root.storeCommand(["seed", String(count > 0 ? count : 25)]))

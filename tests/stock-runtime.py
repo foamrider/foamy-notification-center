@@ -65,7 +65,7 @@ clients = base / "clients.json"
 clients.write_text("{broken JSON")
 dispatches = base / "dispatches"
 (bin / "hyprctl").write_text(
-    "#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nif sys.argv[1]=='clients':print(Path("
+    f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\nif sys.argv[1]=='clients':print(Path("
     + repr(str(clients))
     + ").read_text())\nelse:Path("
     + repr(str(dispatches))
@@ -101,8 +101,6 @@ env.update(
 )
 env["PATH"] = str(bin) + ":" + env["PATH"]
 log = (base / "log").open("w")
-# Its own process group: stop() also ends the scripts its Processes started.
-proc = hostenv.ProcessGroup(["qs", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
 
 
 def ipc(t, *args):
@@ -125,6 +123,33 @@ def wait(fn, timeout=10):
             pass
         time.sleep(0.1)
     raise AssertionError((base / "log").read_text())
+
+
+if not custom:
+    # By default (FOAMY_NOTIFICATION_CENTER_TEST_IPC unset), the test IPC target
+    # must NOT be registered on a user's shell.
+    default_env = dict(env)
+    default_env.pop("FOAMY_NOTIFICATION_CENTER_TEST_IPC", None)
+    with hostenv.ProcessGroup(["qs", "-p", str(app), "--no-color"], env=default_env, stdout=log, stderr=log):
+        wait(
+            lambda: (
+                "target foamy.notification-center.store"
+                in subprocess.check_output(
+                    ["qs", "ipc", "-n", "-p", str(app), "show"], env=default_env, text=True, timeout=3
+                )
+            )
+        )
+        default_shown = subprocess.check_output(
+            ["qs", "ipc", "-n", "-p", str(app), "show"], env=default_env, text=True, timeout=3
+        )
+        default_targets = {line.split()[1] for line in default_shown.splitlines() if line.startswith("target ")}
+        assert "foamy.notification-center.store" in default_targets, default_shown
+        assert "foamy.notification-center.test" not in default_targets, default_shown
+        assert "foamy.notification-center" not in default_targets, default_shown
+
+env["FOAMY_NOTIFICATION_CENTER_TEST_IPC"] = "1"
+# Its own process group: stop() also ends the scripts its Processes started.
+proc = hostenv.ProcessGroup(["qs", "-p", str(app), "--no-color"], env=env, stdout=log, stderr=log)
 
 
 # The service runs one DND command at a time and ignores a toggle meanwhile (a
@@ -235,9 +260,9 @@ try:
         wait(lambda: status()["entries"] == 0)
         assert not status()["focusError"]
         assert not status()["dndError"]
-        assert "Process failed to start" in (base / "log").read_text(), "omarchy-shell did start"
         toggle()
         wait(lambda: bool(status()["dndError"]) and not status()["dndBusy"])
+        assert "Process failed to start" in (base / "log").read_text(), "omarchy-shell did start"
         assert not status()["doNotDisturb"]
         for path, text in saved:
             path.write_text(text)

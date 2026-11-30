@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict")
 const test = require("node:test")
-const Model = require("../Model.js")
+const Model = require("./qml-process.cjs").loadJs("Model.js")
 
 const entries = [
   { key: "1-1", app: "Chat", timestamp: 100, urgency: 2, appIcon: "chat-icon", image: "avatar", summary: "Old alert" },
@@ -58,5 +58,23 @@ test("sender names cannot collide with object properties and duplicate keys are 
   const rows = [{ key: "4-1", app: "__proto__", timestamp: 400 }, null, ...entries, entries[0]]
   assert.equal(Model.groupsFor(rows).length, 3)
   assert.equal(Model.groupsFor(rows)[1].entries.length, 2)
+})
+
+test("group app names and glyphs fold control characters and enforce single-line / single-glyph bounds", () => {
+  const noisy = Model.groupsFor([{
+    key: "7-1",
+    app: "Line1\r\nLine2\x07\t" + "x".repeat(200),
+    glyph: " \n\t\u{f009a}EXTRA\nLINES ",
+    timestamp: 700
+  }])[0]
+  assert.doesNotMatch(noisy.app, /[\x00-\x1f\x7f-\x9f\u2028\u2029]/)
+  assert.ok(noisy.app.startsWith("Line1 Line2 x"), noisy.app)
+  assert.ok(noisy.app.endsWith("…"), noisy.app)
+  assert.equal([...noisy.app].length, 120)
+  assert.equal(noisy.glyph, "\u{f009a}")
+
+  const blank = Model.groupsFor([{ key: "8-1", app: "\r\n\t\x00", glyph: "\r\n\x07", timestamp: 800 }])[0]
+  assert.equal(blank.app, "Unknown app")
+  assert.equal(blank.glyph, "")
 })
 

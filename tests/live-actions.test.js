@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const test = require('node:test')
-const Model = require('../Model.js')
+const Model = require('./qml-process.cjs').loadJs('Model.js')
 const source = fs.readFileSync(path.join(__dirname, '../Service.qml'), 'utf8')
 const plain = value => JSON.parse(JSON.stringify(value))
 

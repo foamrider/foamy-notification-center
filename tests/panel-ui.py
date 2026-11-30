@@ -732,7 +732,14 @@ ShellRoot {
         inlineShell = bar.shell
         bar.shell = null
         openPanel()
-        panel.openSettings()
+        // Modified letter keys (Ctrl+S, Alt+S) are ignored; plain "s" opens Settings.
+        panel.keyCatcher.forceActiveFocus()
+        waitUntil(function() { return panel.keyCatcher.activeFocus }, "key catcher has focus")
+        keyClick(Qt.Key_S, Qt.ControlModifier)
+        keyClick(Qt.Key_S, Qt.AltModifier)
+        same(panel.editingSettings, false, "modified letter keys do not open Settings")
+        keyClick(Qt.Key_S)
+        same(panel.editingSettings, true, "plain s opens Settings")
         var days = null
         waitUntil(function() {
           days = panel.settingsPane ? findChild(panel.settingsPane, "center-keepDays") : null
@@ -740,8 +747,9 @@ ShellRoot {
         }, "the settings page shows the number field")
         same(days.field.text, "30", "the stored number")
         typeNine(days)
+        check(days.enabled && days.field.inputActiveFocus, "saving keeps the edited field enabled and focused")
         waitUntil(function() { return panel.preferenceActive === null && panel.settingsError !== "" }, "the failed save ends")
-        same(panel.settingsError, "Could not save settings. Try again.", "the error after a failed save")
+        same(panel.settingsError, "Couldn't save the setting.", "the error after a failed save")
         same(days.field.text, "30", "the field shows the stored number again")
         waitUntil(function() { return !panel.popupSettingsLoading }, "the settings page settles")
         // The same number again is a new attempt, not a commit already made.

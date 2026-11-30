@@ -168,11 +168,12 @@ Item {
         width: parent.width
         height: root.hasPreview ? Math.min(width * 9 / 16, Style.space(104)) : 0
         visible: root.hasPreview
+        clip: true
         source: root.showPreview ? String(root.entry.preview || "") : ""
         sourceSize.width: Math.round(width * 2)
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
-        layer.enabled: true
+        layer.enabled: GraphicsInfo.api !== GraphicsInfo.Software
         layer.effect: MultiEffect {
           maskEnabled: true
           maskSource: previewMask
@@ -257,7 +258,7 @@ Item {
       radius: FoamyStyle.radius
       color: "black"
       visible: false
-      layer.enabled: true
+      layer.enabled: GraphicsInfo.api !== GraphicsInfo.Software
     }
     FoamyAction {
       id: dismiss

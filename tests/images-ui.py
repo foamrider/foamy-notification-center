@@ -194,6 +194,37 @@ with (
 output = log.read_text()
 print(output)
 hostenv.check(env, output, *hostenv.calls(base))
+
+
+def check_preview_pixels(png_path):
+    samples = subprocess.check_output(
+        [
+            "magick",
+            str(png_path),
+            "-format",
+            "%[fx:w],%[fx:h];"
+            "%[fx:p{round(w/2),round(h*0.62)}.r],%[fx:p{round(w/2),round(h*0.62)}.g],%[fx:p{round(w/2),round(h*0.62)}.b];"
+            "%[fx:p{round(w/2),round(h*0.85)}.r],%[fx:p{round(w/2),round(h*0.85)}.g],%[fx:p{round(w/2),round(h*0.85)}.b]",
+            "info:",
+        ],
+        text=True,
+        timeout=5,
+    ).strip()
+    _, top_s, bot_s = samples.split(";")
+    top = [float(c) for c in top_s.split(",")]
+    bot = [float(c) for c in bot_s.split(",")]
+    assert top != bot and top[2] > top[1] and bot[1] > bot[2], (
+        f"{png_path.name}: previewImage drew no gradient pixels (top={top}, bot={bot})"
+    )
+
+
 assert status == 0 and "IMAGES_UI 2 passed 0 failed" in output, f"images-ui failed; log and captures in {base}"
+for capture_name in (
+    "images-wide-dark.png",
+    "images-narrow-dark.png",
+    "images-wide-light.png",
+    "images-narrow-light.png",
+):
+    check_preview_pixels(app / capture_name)
 # Keep the captures only when they are needed to see what failed.
 shutil.rmtree(base)

@@ -1,6 +1,6 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const M = require('../Model.js')
+const M = require('./qml-process.cjs').loadJs('Model.js')
 
 const entries = [
   {key:'3-1',app:'Vivaldi',body:'teams.microsoft.com\nNew message',timestamp:300},
