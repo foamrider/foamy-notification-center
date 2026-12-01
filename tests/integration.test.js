@@ -88,17 +88,19 @@ test('a list read older than a watcher event is dropped and repeated; invalid or
  ctx=service();ctx.loadError='old error';ctx.removedKeys={'2-1':true};finish(ctx,rows)
  assert.equal(ctx.hasMore,true);assert.deepEqual(keys(ctx),['3-1']);assert.deepEqual(Array.from(ctx.unreadSource,e=>e.key),['3-1'])
  assert.equal(ctx.loadError,'');assert.equal(ctx.loaded,true);assert.equal(ctx.resets,1)
- // The rows answer the search the read was started with, even when the
- // field changed while it ran; a search read never feeds the unread badge.
- for(const now of ['x','']) {
-  ctx=service();ctx.listQuery='x';ctx.searchQuery=now;finish(ctx,JSON.stringify([{key:'3-1'}]))
-  assert.equal(ctx.hasMore,false);assert.deepEqual(keys(ctx),['3-1']);assert.equal(ctx.unreadSource,'untouched',now);assert.equal(ctx.entriesQuery,'x',now)
+ // Typing on or closing search must discard the old matches.
+ for(const now of ['xy','']) {
+  ctx=service();ctx.listQuery='x';ctx.searchQuery=now;finish(ctx,rows)
+  assert.deepEqual(keys(ctx),['1-1']);assert.equal(ctx.resets,0);assert.equal(ctx.loadPending,true)
+  assert.equal(ctx.hasMore,false);assert.equal(ctx.unreadSource,'untouched')
  }
+ ctx=service();ctx.listQuery='x';ctx.searchQuery='x';finish(ctx,JSON.stringify([{key:'3-1'}]))
+ assert.deepEqual(keys(ctx),['3-1']);assert.equal(ctx.unreadSource,'untouched')
  // An unchanged list for the same search does not reset the view; a changed
  // one does, and so do the same rows found by another search.
  finish(ctx,JSON.stringify([{key:'3-1'}]));assert.equal(ctx.resets,1)
  finish(ctx,JSON.stringify([{key:'4-1'}]));assert.equal(ctx.resets,2);assert.deepEqual(keys(ctx),['4-1'])
- ctx.listQuery='xy';finish(ctx,JSON.stringify([{key:'4-1'}]));assert.equal(ctx.resets,3);assert.equal(ctx.entriesQuery,'xy')
+ ctx.searchQuery='xy';ctx.listQuery='xy';finish(ctx,JSON.stringify([{key:'4-1'}]));assert.equal(ctx.resets,3);assert.equal(ctx.entriesQuery,'xy')
  // A failed read says so and runs a queued read; a missing helper shows its own text.
  ctx=service();ctx.loadPending=true;exit(ctx,1)
  assert.match(ctx.loadError,/Could not refresh notification history/);assert.equal(ctx.reloadArchive.restarts,1)
@@ -115,11 +117,11 @@ test('a list read older than a watcher event is dropped and repeated; invalid or
  }
  // The user left the search before its read failed (closed it, or typed on):
  // the rows on screen stay as they are, and the queued read for the present
- // search decides. Only the error is told.
+ // search decides.
  for(const [shown,asked,now] of [['','zzz',''],['x','xy','xyz'],['x','xy','x']]) {
   ctx=service();ctx.entriesQuery=shown;ctx.listQuery=asked;ctx.searchQuery=now;ctx.hasMore=true;ctx.loadPending=true;exit(ctx,1)
   assert.deepEqual(keys(ctx),['1-1'],asked+' left for '+now);assert.equal(ctx.hasMore,true,asked);assert.equal(ctx.entriesQuery,shown,asked);assert.equal(ctx.resets,0,asked)
-  assert.notEqual(ctx.loadError,'',asked);assert.equal(ctx.reloadArchive.restarts,1,asked)
+  assert.equal(ctx.loadError,'',asked);assert.equal(ctx.reloadArchive.restarts,1,asked)
  }
  ctx=service();exit(ctx,0);assert.equal(ctx.loadError,'');assert.equal(ctx.reloadArchive.restarts,0)
  ctx=service();ctx.loadPending=true;exit(ctx,127)
@@ -491,22 +493,38 @@ test('storeEnvironment drives the real helper across list, seen, remove and clea
  // seenProc and markProc settle cleanly on both normal exit and failed start, preserving seenPending.
  let clock=10
  const commands=[]
- const ctx=vm.createContext({Date:{now:()=>clock},String,helperUnavailable:false,lastSeen:0,seenPending:'',storeCommand:a=>a})
+ const ctx=vm.createContext({Date:{now:()=>clock},String,helperUnavailable:false,lastSeen:0,seenPending:0,seenError:'',storeUnavailable:()=>false,storeCommand:a=>a})
  ctx.root=ctx
- for(const name of ['readSeen','markSeen','finishMarkSeen']) vm.runInContext(take(name),ctx)
+ for(const name of ['readSeen','markSeen','startMarkSeen','finishMarkSeen']) vm.runInContext(take(name),ctx)
  ctx.seenProc=processFixture(source,'seenProc',ctx,{})
  ctx.markProc=processFixture(source,'markProc',ctx,{})
  Object.defineProperty(ctx.markProc,'command',{get(){return this._cmd||[]},set(v){this._cmd=Array.from(v);commands.push(this._cmd[1])}})
  ctx.readSeen();assert.equal(ctx.seenProc.launched,true);ctx.seenProc.failStart();assert.equal(ctx.seenProc.launched,false)
  ctx.markSeen();clock=20;ctx.markSeen()
- assert.deepEqual(commands,['10']);assert.equal(ctx.seenPending,'20')
+ assert.deepEqual(commands,['10']);assert.equal(ctx.lastSeen,0)
  ctx.markProc.exit(0,0)
- assert.deepEqual(commands,['10','20']);assert.equal(ctx.seenPending,'')
+ assert.deepEqual(commands,['10','20']);assert.equal(ctx.lastSeen,10)
+ // A delayed read started before the write must not roll the badge back.
+ ctx.readSeen()
  ctx.markProc.exit(0,0)
- // Failed start on markProc drains seenPending once and settles launched=false.
+ assert.equal(ctx.lastSeen,20)
+ const readBlock=require('./qml-process.cjs').block(source,'seenProc')
+ const readAt=readBlock.indexOf('onStreamFinished: {')
+ const deliverSeen=stamp=>{
+  ctx.text=JSON.stringify({ok:true,seen:stamp})
+  vm.runInContext(readBlock.slice(readBlock.indexOf('{',readAt),readBlock.indexOf('\n      }',readAt)+8),ctx)
+  ctx.seenProc.exit(0,0)
+ }
+ deliverSeen(5);assert.equal(ctx.lastSeen,20)
+ ctx.readSeen();deliverSeen(25);assert.equal(ctx.lastSeen,25)
+ // The failed start runs the newer queued stamp once; its failure stays retryable.
  clock=30;ctx.markSeen();clock=40;ctx.markSeen()
  ctx.markProc.failStart();assert.deepEqual(commands,['10','20','30','40']);assert.equal(ctx.markProc.launched,true)
- ctx.markProc.failStart();assert.equal(ctx.markProc.launched,false);assert.equal(ctx.seenPending,'')
+ ctx.markProc.failStart();assert.equal(ctx.markProc.launched,false);assert.equal(ctx.lastSeen,25)
+ assert.match(ctx.seenError,/retry/i)
+ clock=35;ctx.markSeen();assert.equal(commands.at(-1),'40')
+ ctx.markProc.exit(1,0);assert.equal(ctx.lastSeen,25);assert.match(ctx.seenError,/retry/i)
+ clock=45;ctx.markSeen();ctx.markProc.exit(0,0);assert.equal(ctx.lastSeen,45);assert.equal(ctx.seenError,'')
 })
 test('a helper missing for this CPU is reported once, translated, and never restarted',()=>{
  const source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')

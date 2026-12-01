@@ -49,6 +49,7 @@
   "Could not focus the sending app. Open the app and try again.": "Could not focus the sending app. Open the app and try again.",
   "Could not clear notifications. Try again.": "Could not clear notifications. Try again.",
   "Could not read notification history.": "Could not read notification history.",
+  "Could not mark notifications as read. Reopen the center to retry.": "Could not mark notifications as read. Reopen the center to retry.",
   "Could not refresh notification history. Reopen the center to retry.": "Could not refresh notification history. Reopen the center to retry.",
   "Invalid notification history response.": "Invalid notification history response.",
   "notification watcher failed to start": "notification watcher failed to start",

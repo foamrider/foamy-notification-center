@@ -52,7 +52,7 @@ function processFixture(source, id, root, props) {
   const runExited = (code, status) => {
     if (!exited) return
     if (exited.startsWith("function")) vm.runInContext(`(${exited})(${code}, ${status})`, proc)
-    else vm.runInContext(`(function() ${exited})()`, proc)
+    else vm.runInContext(`(function() { ${exited} })()`, proc)
   }
   const runChanged = () => { if (changed) vm.runInContext(changed, proc) }
   proc.starts = 0

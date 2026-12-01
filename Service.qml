@@ -45,7 +45,7 @@ Item {
   // it ends, so one request never jumps two pages.
   readonly property bool listing: listProc.running
   function loadMore() {
-    if (!hasMore || listLimit >= maxItems || listProc.running)
+    if (entriesQuery !== searchQuery || !hasMore || listLimit >= maxItems || listProc.running)
       return
     listLimit = Math.min(maxItems, listLimit + pageSize)
     load()
@@ -357,8 +357,10 @@ Item {
   // search the user has left decides nothing about the rows on screen: the
   // read for the present search is queued behind it (onSearchQueryChanged).
   function listFailed(message) {
+    if (root.listQuery !== root.searchQuery)
+      return
     root.loadError = message
-    if (root.listQuery !== root.searchQuery || root.entriesQuery === root.listQuery)
+    if (root.entriesQuery === root.listQuery)
       return
     root.hasMore = false
     root.entries = []
@@ -390,24 +392,25 @@ Item {
   function readSeen() {
     if (seenProc.running || root.helperUnavailable)
       return
+    seenProc.superseded = false
     seenProc.command = root.storeCommand(["seen"])
     seenProc.launched = true
     seenProc.running = true
   }
 
-  // The stamp is taken when the panel is opened. One opened while a write runs
-  // is kept and written afterwards (it used to be dropped from disk).
-  property string seenPending: ""
+  // Keep the newest requested stamp until a write succeeds. Only the persisted
+  // stamp clears the badge. Reopening retries a failed write.
+  property double seenPending: 0
+  property string seenError: ""
   function markSeen() {
-    var stamp = Date.now()
-    root.lastSeen = stamp
-    if (root.helperUnavailable)
-      return
-    if (markProc.running) {
-      seenPending = String(stamp)
-      return
-    }
-    markProc.command = root.storeCommand(["seen", String(stamp)])
+    seenPending = Math.max(seenPending, Date.now())
+    if (!markProc.running && !root.helperUnavailable)
+      startMarkSeen()
+  }
+
+  function startMarkSeen() {
+    markProc.stamp = seenPending
+    markProc.command = root.storeCommand(["seen", String(markProc.stamp)])
     markProc.launched = true
     markProc.running = true
   }
@@ -420,26 +423,34 @@ Item {
   property var quietRemovalKeys: ({})
 
   function removeMany(keys, handledByPeer) {
-    var queued = pendingRemovalKeys.slice()
+    if (root.helperUnavailable) {
+      removalError = FoamyNative.UNAVAILABLE_TEXT
+      return false
+    }
+    var additions = new Set()
     for (var i = 0; i < keys.length; i++) {
       var key = String(keys[i] || "")
-      if (!key || removedKeys[key])
-        continue
-      if (queued.length >= removeQueueLimit)
-        break
+      if (key && !removedKeys[key])
+        additions.add(key)
+    }
+    if (pendingRemovalKeys.length + additions.size > removeQueueLimit) {
+      removalError = "Could not dismiss notifications. Try again."
+      return false
+    }
+    if (additions.size === 0)
+      return true
+    // Admit the whole batch before marking any row as removed.
+    additions.forEach(function (key) {
       removedKeys[key] = true
       if (handledByPeer)
         quietRemovalKeys[key] = true
-      queued.push(key)
-    }
-    if (queued.length === pendingRemovalKeys.length)
-      return
-    // Capture exact keys before watcher updates; later arrivals from the same app survive.
-    pendingRemovalKeys = queued
+    })
+    pendingRemovalKeys = pendingRemovalKeys.concat(Array.from(additions))
     entries = visibleEntries(entries)
     unreadSource = visibleEntries(unreadSource)
     entriesReset()
     startRemoval()
+    return true
   }
 
   function startRemoval() {
@@ -855,7 +866,7 @@ Item {
     }
     archiveRevision++
 
-    if (searchQuery) {
+    if (searchQuery || entriesQuery) {
       reloadArchive.restart()
       return
     }
@@ -992,7 +1003,7 @@ Item {
     stdout: StdioCollector {
       onStreamFinished: {
         // A watcher event newer than this read wins; reconcile again after the read drains.
-        if (root.listRevision !== root.archiveRevision) {
+        if (root.listRevision !== root.archiveRevision || root.listQuery !== root.searchQuery) {
           root.loadPending = true
           reloadArchive.restart()
           return
@@ -1027,6 +1038,7 @@ Item {
 
   Process {
     id: seenProc
+    property bool superseded: false
     property bool launched: false
     environment: root.storeEnvironment
     onExited: launched = false
@@ -1036,33 +1048,43 @@ Item {
       onStreamFinished: {
         try {
           var data = JSON.parse(text)
-          if (data.ok === true)
-            root.lastSeen = Number(data.seen) || 0
+          if (!seenProc.superseded && data.ok === true && Number.isSafeInteger(data.seen) && data.seen >= 0)
+            root.lastSeen = data.seen
         } catch (e) {}
       }
     }
   }
 
-  function finishMarkSeen() {
-    if (!root.seenPending)
-      return
-    markProc.command = root.storeCommand(["seen", root.seenPending])
-    root.seenPending = ""
-    markProc.launched = true
-    markProc.running = true
+  function finishMarkSeen(code, status) {
+    if (code === 0 && status === 0) {
+      // A read already in flight may still deliver the previous disk value.
+      seenProc.superseded = true
+      root.lastSeen = markProc.stamp
+      seenError = ""
+      if (seenPending === markProc.stamp)
+        seenPending = 0
+    } else {
+      seenError = "Could not mark notifications as read. Reopen the center to retry."
+      if (storeUnavailable(code))
+        return
+    }
+    // Try a newer request once. A failed final stamp waits for the next open.
+    if (seenPending > markProc.stamp)
+      startMarkSeen()
   }
 
   Process {
     id: markProc
     property bool launched: false
+    property double stamp: 0
     environment: root.storeEnvironment
-    onExited: {
+    onExited: function (code, status) {
       launched = false
-      root.finishMarkSeen()
+      root.finishMarkSeen(code, status)
     }
     onRunningChanged: if (!running && launched) {
       launched = false
-      root.finishMarkSeen()
+      root.finishMarkSeen(1, 0)
     }
   }
 
@@ -1090,8 +1112,7 @@ Item {
         return typeof key !== "string" || !/^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$/.test(key)
       }))
         return "error: invalid keys"
-      root.removeMany(keys)
-      return "ok"
+      return root.removeMany(keys) ? "ok" : "busy"
     }
     // Foamy handled these (its journal is already durable): remove them durably
     // here too, without asking Foamy to release them again.
@@ -1101,8 +1122,7 @@ Item {
         return typeof key !== "string" || !/^[0-9]+-[0-9]+$/.test(key)
       }))
         return "error: invalid keys"
-      root.removeMany(keys, true)
-      return "ok"
+      return root.removeMany(keys, true) ? "ok" : "busy"
     }
     // Foamy started, migrated or changed its settings: re-read over IPC.
     function peerChanged(what: string): string {

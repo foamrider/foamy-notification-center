@@ -497,6 +497,8 @@ ShellRoot {
         tryCompare(search, "inputActiveFocus", true, roundTrip)
         keyClick(Qt.Key_A)
         compare(panel.filter, "a")
+        // Navigation becomes available when the archive answers this query.
+        tryCompare(store, "entriesQuery", "a", roundTrip)
         keyClick(Qt.Key_Down)
         tryCompare(search, "inputActiveFocus", false, roundTrip)
         search.focusInput()

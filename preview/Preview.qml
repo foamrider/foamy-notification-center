@@ -104,6 +104,7 @@ Item {
     property string snoozeError: ""
     property string focusError: ""
     // "error": a Clear all that failed, its line under the header.
+    property string seenError: ""
     property string removalError: preview.previewState === "error" ? "Could not clear notifications. Try again." : ""
     property double lastSeen: preview.now - 120000
     property string searchQuery: ""

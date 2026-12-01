@@ -87,6 +87,7 @@ ShellRoot {
     property bool snoozeBusy: false
     property string snoozeError: ""
     property string focusError: ""
+    property string seenError: ""
     property string removalError: ""
     property double lastSeen: 0
     property string searchQuery: ""
@@ -309,20 +310,24 @@ ShellRoot {
         check(FoamyPalette.contrastRatio(error.color, card.color) >= 4.5, "the error line " + error.color + " reads on " + card.color)
         check(!shows("Nothing has come in yet"), "a failed read does not also say the archive is empty")
         panel.filter = "zzz"
+        store.searchQuery = "zzz"
         store.entriesQuery = "zzz"
         store.show([])
         check(!shows("Nothing matches “zzz”"), "a failed search read does not say nothing matches")
         panel.filter = ""
+        store.searchQuery = ""
         store.entriesQuery = ""
         store.show([])
         store.loadError = ""
         check(!error.visible, "the error line goes once the read works")
         store.show(shell.entries(2, true))
         panel.filter = "zzz"
+        store.searchQuery = "zzz"
         store.entriesQuery = "zzz"
         store.show([])
         waitUntil(function() { return panel.rows.length === 0 && shows("Nothing matches “zzz”") }, "a search without hits names the query")
         panel.filter = ""
+        store.searchQuery = ""
         store.entriesQuery = ""
         store.show(shell.entries(2, true))
         waitUntil(function() { return panel.rows.length > 0 && !shows("Nothing has come in yet") }, "rows replace the empty line")
@@ -565,11 +570,16 @@ ShellRoot {
         openPanel()
         panel.startSearch()
         var search = findChild(panel.view, "notificationSearch")
-        waitUntil(function() { return search !== null && search.visible }, "the search field opens")
+        waitUntil(function() { return search !== null && search.inputActiveFocus }, "the search field has the keys")
         // The store gets the trimmed query; its matcher folds case fully, so
         // "strasse" finds "Straße". The panel shows that answer as it is.
         search.text = "strasse "
         same(store.searchQuery, "strasse", "the store searches the trimmed text")
+        keyClick(Qt.Key_Down)
+        check(search.inputActiveFocus, "Down waits for rows that answer the search")
+        keyClick(Qt.Key_Return)
+        check(search.inputActiveFocus, "Enter waits for rows that answer the search")
+        check(!panel.list.visible, "the old rows cannot receive pointer clicks")
         var found = [{key: "3000000-1", timestamp: 1793350800000, app: "Maps", appIcon: "", summary: "Straße closed", body: "Detour", urgency: 1},
                      {key: "2999999-1", timestamp: 1793350700000, app: "Maps", appIcon: "", summary: "Hauptstrasse", body: "Open again", urgency: 1}]
         store.entriesQuery = "strasse"
@@ -578,6 +588,9 @@ ShellRoot {
         check(panel.rows[0].kind === "header" && panel.rows[0].expanded, "a search opens the stack")
         check(!shows("Nothing matches “strasse ”"), "no empty line while rows are found")
         panel.endSearch()
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Delete)
+        same(store.removed.length, 0, "keys cannot dismiss a former match while the full list loads")
       }
 
       function test_search_opens_over_the_band_title_and_the_list_stays() {

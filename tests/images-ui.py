@@ -60,6 +60,7 @@ subprocess.run(
     check=True,
 )
 subprocess.run(["magick", "-size", "1440x900", "gradient:#8aadf4-#a6da95", str(picture)], check=True)
+subprocess.run(["magick", "-size", "8x720", "gradient:", str(app / "portrait.png")], check=True)
 bomb = bytearray(icon.read_bytes())
 frame = bomb.index(b"\xff\xc2")
 bomb[frame + 5 : frame + 9] = (60000).to_bytes(2, "big") * 2
@@ -141,6 +142,14 @@ ShellRoot {
         tryVerify(function(){return root.entry.summary==="Themed icon retained"})
         compare(root.entry.appIcon,"foot")
 THEMED_CHECK
+        var portraitUrl=Qt.resolvedUrl("portrait.png").toString()
+        row.entry=Object.assign({},root.entry,{preview:portraitUrl})
+        var portrait=imageFor(row,portraitUrl)
+        verify(portrait!==null)
+        tryCompare(portrait,"status",Image.Ready)
+        console.log("Portrait decode",portrait.sourceSize.width,portrait.sourceSize.height)
+        compare(portrait.sourceSize.width,8)
+        compare(portrait.sourceSize.height,720)
       }
     }
   }

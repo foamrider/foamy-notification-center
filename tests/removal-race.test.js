@@ -299,3 +299,20 @@ test("removeProc chunks large key sets to avoid argv E2BIG and settles on failed
  assert.equal(state.removalError,"Could not dismiss notifications. Try again.")
  assert.equal(state.reloads,1)
 })
+
+test("a removal batch that cannot fit can be retried intact", () => {
+  const state = service()
+  state.removeQueueLimit = 2
+  state.remove("100-1")
+  state.remove("200-1")
+  state.entries = [{key:"300-1"}, {key:"400-1"}]
+  assert.equal(state.removeMany(["200-1","300-1","400-1"], true), false)
+  assert.deepEqual(Object.keys(state.removedKeys), ["100-1","200-1"])
+  assert.deepEqual(Object.keys(state.quietRemovalKeys), [])
+  assert.equal(state.entries.length, 2)
+  assert.deepEqual(Array.from(state.pendingRemovalKeys), ["200-1"])
+  assert.match(state.removalError, /Try again/)
+  assert.equal(state.removeMany(["300-1","300-1"], true), true)
+  assert.deepEqual(Array.from(state.pendingRemovalKeys), ["200-1","300-1"])
+  assert.deepEqual(Object.keys(state.quietRemovalKeys), ["300-1"])
+})

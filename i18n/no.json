@@ -49,6 +49,7 @@
   "Could not focus the sending app. Open the app and try again.": "Kunne ikke vise appen som sendte varselet. Åpne appen og prøv igjen.",
   "Could not clear notifications. Try again.": "Kunne ikke tømme varslene. Prøv igjen.",
   "Could not read notification history.": "Kunne ikke lese varselhistorikken.",
+  "Could not mark notifications as read. Reopen the center to retry.": "Kunne ikke merke varslene som lest. Åpne varselsenteret på nytt for å prøve igjen.",
   "Could not refresh notification history. Reopen the center to retry.": "Kunne ikke oppdatere varselhistorikken. Åpne varselsenteret på nytt for å prøve igjen.",
   "Invalid notification history response.": "Ugyldig svar fra varselhistorikken.",
   "notification watcher failed to start": "Overvåkingen av varsler startet ikke.",

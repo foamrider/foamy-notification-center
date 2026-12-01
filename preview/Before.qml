@@ -101,6 +101,7 @@ Item {
     property bool snoozeBusy: false
     property string snoozeError: ""
     property string focusError: ""
+    property string seenError: ""
     property string removalError: ""
     property double lastSeen: preview.now - 120000
     property string searchQuery: ""

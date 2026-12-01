@@ -406,6 +406,7 @@ Ui.Panel {
 
   // -------------------------------------------------------------------- state
 
+  readonly property bool rowsCurrent: !!store && store.entriesQuery === store.searchQuery
   readonly property var entries: store ? store.entries : []
   property string filter: ""
   // What the rows are marked against. Opening the center makes everything in
@@ -573,6 +574,8 @@ Ui.Panel {
   }
 
   function moveCursor(dx, dy) {
+    if (!rowsCurrent)
+      return
     keyboardNavigation = true
     if (dy < 0 && cursorIndex <= 0 && !searching) {
       cursorOnSettings = true
@@ -614,7 +617,7 @@ Ui.Panel {
         openSettings()
       return
     }
-    if (cursorIndex < 0 || cursorIndex >= rows.length)
+    if (!rowsCurrent || cursorIndex < 0 || cursorIndex >= rows.length)
       return
     var row = rows[cursorIndex]
     if (removeOnly || cursorDismiss) {
@@ -644,7 +647,7 @@ Ui.Panel {
       store.pressAction(row, index)
   }
   function pressCursorAction(index) {
-    if (cursorOnSettings || cursorIndex < 0 || cursorIndex >= rows.length || rows[cursorIndex].kind !== "message")
+    if (!rowsCurrent || cursorOnSettings || cursorIndex < 0 || cursorIndex >= rows.length || rows[cursorIndex].kind !== "message")
       return
     pressAction(rows[cursorIndex].entry, index)
   }
@@ -931,6 +934,8 @@ Ui.Panel {
                   root.endSearch()
                 } else if (event.key === Qt.Key_Down) {
                   event.accepted = true
+                  if (!root.rowsCurrent)
+                    return
                   keyCatcher.forceActiveFocus()
                   root.cursorIndex = -1
                   root.moveCursor(0, 1)
@@ -938,6 +943,8 @@ Ui.Panel {
               }
               // Keep the query while handing keyboard navigation to its results.
               onAccepted: {
+                if (!root.rowsCurrent)
+                  return
                 keyCatcher.forceActiveFocus()
                 root.cursorIndex = -1
                 root.moveCursor(0, 1)
@@ -1032,7 +1039,7 @@ Ui.Panel {
             x: FoamyStyle.padding
             width: parent.width - FoamyStyle.padding * 2
             textFormat: Text.PlainText
-            text: keyCatcher.search.pasteError ? root.tr(keyCatcher.search.pasteError) : (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (root.store.focusError || root.store.loadError || root.store.removalError)) : "")
+            text: keyCatcher.search.pasteError ? root.tr(keyCatcher.search.pasteError) : (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (root.store.focusError || root.store.loadError || root.store.removalError || root.store.seenError)) : "")
             visible: text !== ""
             color: FoamyPalette.onSurface(FoamyPalette.error)
             font.family: root.fontFamily
@@ -1046,7 +1053,7 @@ Ui.Panel {
             id: listLoader
             width: parent.width
             active: true
-            visible: (root.rows.length > 0 || (item && item.contentHeight > 0))
+            visible: root.rowsCurrent && (root.rows.length > 0 || (root.list && root.list.contentHeight > 0))
             // Keep the lightweight list; detach its model to release delegates after fade-out.
             sourceComponent: Component {
               NotificationList {
@@ -1214,11 +1221,11 @@ Ui.Panel {
             width: parent.width - FoamyStyle.padding * 2
             // A read error above says the list is not known, so this line
             // must not also call it empty.
-            visible: root.rows.length === 0 && (!root.list || root.list.contentHeight <= 0) && !(root.store && root.store.loadError)
+            visible: (!root.rowsCurrent || (root.rows.length === 0 && (!root.list || root.list.contentHeight <= 0))) && !(root.store && root.store.loadError)
             horizontalAlignment: Text.AlignHCenter
             topPadding: Style.space(22)
             bottomPadding: Style.space(22)
-            text: !root.loaded ? root.tr("Reading the archive…") : root.filter !== "" ? root.tr("Nothing matches “%1”", root.filter) : root.tr("Nothing has come in yet")
+            text: !root.loaded || !root.rowsCurrent ? root.tr("Reading the archive…") : root.filter !== "" ? root.tr("Nothing matches “%1”", root.filter) : root.tr("Nothing has come in yet")
             wrapMode: Text.WordWrap
             font.family: root.fontFamily
             font.pixelSize: FoamyStyle.font.bodySmall

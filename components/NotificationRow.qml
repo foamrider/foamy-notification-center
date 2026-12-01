@@ -170,7 +170,8 @@ Item {
         visible: root.hasPreview
         clip: true
         source: root.showPreview ? String(root.entry.preview || "") : ""
-        sourceSize.width: Math.round(width * 2)
+        // The helper normalizes both sides to at most 720 px. Decode at that
+        // native size and let the item crop even the narrowest portrait.
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
         layer.enabled: GraphicsInfo.api !== GraphicsInfo.Software
