@@ -486,6 +486,20 @@ test('a missing seen stamp is zero and invalid or unreadable stamps fail', t => 
  assert.deepEqual(JSON.parse(result.stdout), {ok:false, error:'could not read seen'})
 })
 
+test('unread propagates a failed seen-stamp read', t => {
+ const f = fixture(t), seen = path.join(f.store, 'seen')
+ assert.equal(f.run('unread').unread, 0)
+ fs.writeFileSync(path.join(f.store, 'archive.jsonl'), JSON.stringify({timestamp:9})+'\n')
+ assert.equal(f.run('unread').unread, 1)
+ fs.writeFileSync(seen, 'broken')
+ for (const kind of ['malformed', 'directory']) {
+  if (kind === 'directory') { fs.unlinkSync(seen); fs.mkdirSync(seen) }
+  const result = helper.spawnSync(['unread'], {env:f.env, encoding:'utf8', timeout:5000})
+  assert.equal(result.status, 1, kind)
+  assert.deepEqual(JSON.parse(result.stdout), {ok:false, error:'could not read seen'})
+ }
+})
+
 test('watch acknowledges a durable removal after its older rows', {timeout:5000}, async t => {
  const f = fixture(t), now = Date.now(), key = now + '-1'
  const watch = helper.spawn(['watch', '--ack-removals'], {env:f.env})

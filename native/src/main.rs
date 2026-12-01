@@ -270,7 +270,11 @@ fn run(args: Vec<String>) -> ExitCode {
         }
         "unread" => {
             or_fail(store.ensure());
-            print_line(&format!("{{\"ok\":true,\"unread\":{}}}", store.unread()));
+            let seen = store.seen().unwrap_or_else(|_| fail("could not read seen"));
+            print_line(&format!(
+                "{{\"ok\":true,\"unread\":{}}}",
+                store.unread(seen)
+            ));
         }
         "seed" => {
             or_fail(store.ensure());

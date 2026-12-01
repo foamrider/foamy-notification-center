@@ -1200,15 +1200,9 @@ impl Store {
         Ok(json::jq(&Value::Arr(page)))
     }
 
-    /// `unread`: archived rows newer than the seen stamp (0 when either
-    /// cannot be read).
-    pub fn unread(&self) -> String {
-        let seen = slurp(&self.seen)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "0".into());
-        let Some(seen) = json::parse(seen.as_bytes(), Dialect::Jq) else {
-            return "0".into();
-        };
+    /// Count archived rows newer than the validated seen stamp.
+    pub fn unread(&self, seen: u64) -> String {
+        let seen = Value::int(i128::from(seen));
         let Ok(data) = fs::read(&self.archive) else {
             return "0".into();
         };
