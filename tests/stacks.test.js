@@ -77,4 +77,3 @@ test("group app names and glyphs fold control characters and enforce single-line
   assert.equal(blank.app, "Unknown app")
   assert.equal(blank.glyph, "")
 })
-

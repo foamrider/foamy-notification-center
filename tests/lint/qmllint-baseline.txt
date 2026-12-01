@@ -21,7 +21,6 @@ Service.qml: block-scope-var-declaration: var declaration in block scope is hois
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | for (var i = 0; i < source.length; i++) {
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | for (var p = 0; p < pending.length; p++)
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var command = Model.fileCommand(focusEntry)
-Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var data = JSON.parse(text)
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var done = ({})
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var key = String(keys[i] || "")
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var key = String(keys[i] || "")

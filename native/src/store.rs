@@ -42,6 +42,17 @@ pub const REQUEST_LOCK_WAIT: Duration = Duration::from_secs(40);
 /// The error a request answers when [`REQUEST_LOCK_WAIT`] ran out.
 pub const BUSY: &str = "notification store is busy";
 
+/// A millisecond stamp must round-trip exactly through the QML number.
+pub fn seen_stamp(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() > 64 || bytes.contains(&b'\n') {
+        return None;
+    }
+    let Value::Num(stamp) = json::parse(bytes, Dialect::Python)? else {
+        return None;
+    };
+    stamp.exact_uint().filter(|&n| n < (1 << 53))
+}
+
 pub fn now_ms() -> i128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1216,20 +1227,17 @@ impl Store {
         count.to_string()
     }
 
-    /// `seen`: the stamp as stored, when it is one JSON value on one line.
-    pub fn seen(&self) -> String {
-        match slurp(&self.seen) {
-            None => "0".into(),
-            Some(text)
-                if !text.contains('\n') && json::parse(text.as_bytes(), Dialect::Jq).is_some() =>
-            {
-                text
-            }
-            Some(_) => "0".into(),
-        }
+    /// Only an absent stamp means the center has never been opened.
+    pub fn seen(&self) -> Step<u64> {
+        let data = match foamy_helper::fs::read_file_limited(Path::new(&self.seen), 64) {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(_) => return Err(Bad),
+        };
+        seen_stamp(data.strip_suffix(b"\n").unwrap_or(&data)).ok_or(Bad)
     }
 
-    pub fn set_seen(&self, stamp: &str) -> Step {
+    pub fn set_seen(&self, stamp: u64) -> Step {
         write_atomic(&self.seen, format!("{stamp}\n").as_bytes())
     }
 

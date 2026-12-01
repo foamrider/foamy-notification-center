@@ -76,6 +76,24 @@ impl Num {
         self.0.parse().unwrap_or(0.0)
     }
 
+    /// An exact nonnegative integer, including exponent or decimal notation.
+    pub fn exact_uint(&self) -> Option<u64> {
+        let (negative, digits, exponent) = split_number(&self.0)?;
+        if digits == "0" {
+            return Some(0);
+        }
+        if negative {
+            return None;
+        }
+        let significant = digits.trim_end_matches('0');
+        let zeros = i64::try_from(digits.len() - significant.len()).ok()?;
+        let scale = u32::try_from(exponent.checked_add(zeros)?).ok()?;
+        significant
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(10u64.checked_pow(scale)?)
+    }
+
     /// Written without a fraction or exponent (a Python `int`).
     pub fn is_int(&self) -> bool {
         !self.0.contains(['.', 'e', 'E'])

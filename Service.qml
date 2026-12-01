@@ -80,6 +80,8 @@ Item {
   readonly property int removeQueueLimit: 20000
   property var pendingRemovalKeys: []
   property var activeRemovalKeys: []
+  property var drainingRemovalBatches: []
+  property int drainingRemovalCount: 0
 
   readonly property bool watching: watchProc.running
 
@@ -433,12 +435,14 @@ Item {
       if (key && !removedKeys[key])
         additions.add(key)
     }
-    if (pendingRemovalKeys.length + additions.size > removeQueueLimit) {
+    if (drainingRemovalCount + pendingRemovalKeys.length + additions.size > removeQueueLimit) {
       removalError = "Could not dismiss notifications. Try again."
       return false
     }
     if (additions.size === 0)
       return true
+    if (activeRemovalKeys.length === 0 && pendingRemovalKeys.length === 0)
+      removalError = ""
     // Admit the whole batch before marking any row as removed.
     additions.forEach(function (key) {
       removedKeys[key] = true
@@ -458,7 +462,6 @@ Item {
       return
     activeRemovalKeys = pendingRemovalKeys.slice(0, removeBatchSize)
     pendingRemovalKeys = pendingRemovalKeys.slice(removeBatchSize)
-    removalError = ""
     removeProc.command = storeCommand(["remove"].concat(activeRemovalKeys))
     removeProc.launched = true
     removeProc.running = true
@@ -483,6 +486,18 @@ Item {
         load()
       }
     } else {
+      // Invalidate older list replies immediately. The watcher acknowledges
+      // on its own ordered stdout after every row emitted before this write.
+      archiveRevision++
+      if (watchProc.launched) {
+        drainingRemovalBatches.push(activeRemovalKeys)
+        drainingRemovalCount += activeRemovalKeys.length
+        if (watchProc.running)
+          watchProc.write("r")
+      } else {
+        for (i = 0; i < activeRemovalKeys.length; i++)
+          delete removedKeys[activeRemovalKeys[i]]
+      }
       releaseNotificationActions(activeRemovalKeys.filter(function (key) {
         return !quietRemovalKeys[key]
       }))
@@ -491,6 +506,17 @@ Item {
       delete quietRemovalKeys[activeRemovalKeys[j]]
     activeRemovalKeys = []
     startRemoval()
+  }
+
+  function retireRemovalBatches(all) {
+    while (drainingRemovalBatches.length) {
+      const batch = drainingRemovalBatches.shift()
+      for (let i = 0; i < batch.length; i++)
+        delete removedKeys[batch[i]]
+      drainingRemovalCount -= batch.length
+      if (!all)
+        return
+    }
   }
 
   Process {
@@ -815,6 +841,10 @@ Item {
       console.warn("Notification history:", root.loadError)
       return
     }
+    if (entry && entry.event === "removalsDrained") {
+      retireRemovalBatches(false)
+      return
+    }
     // The watcher sends one once its watches are up and the store is synced:
     // it started cleanly, so the next failure restarts it after 1 s again.
     if (entry && entry.event === "storeChanged") {
@@ -941,7 +971,8 @@ Item {
     id: watchProc
     // `launched` as for focusProc: a watcher that can't start is restarted too.
     property bool launched: false
-    command: root.storeCommand(["watch"])
+    command: root.storeCommand(["watch", "--ack-removals"])
+    stdinEnabled: true
     environment: root.storeEnvironment
     // Started once the source is resolved (Component.onCompleted).
     running: false
@@ -953,12 +984,14 @@ Item {
     onStarted: root.watchStartedAt = Date.now()
     onExited: function (exitCode, exitStatus) {
       launched = false
+      root.retireRemovalBatches(true)
       if (root.storeUnavailable(exitCode))
         return
       root.scheduleWatchRestart(Date.now())
     }
     onRunningChanged: if (!running && launched) {
       launched = false
+      root.retireRemovalBatches(true)
       root.scheduleWatchRestart(Date.now())
     }
   }
@@ -1036,22 +1069,42 @@ Item {
     }
   }
 
+  function finishReadSeen(code, status) {
+    if (seenProc.superseded)
+      return
+    var data
+    try {
+      data = JSON.parse(seenOutput.text)
+    } catch (e) {
+      data = null
+    }
+    if (code === 0 && status === 0 && data && data.ok === true && Number.isSafeInteger(data.seen) && data.seen >= 0) {
+      lastSeen = data.seen
+      if (!seenPending)
+        seenError = ""
+      return
+    }
+    // A read must leave a failed write visible until the user retries it.
+    if (!seenPending || !seenError)
+      seenError = "Could not read the last-seen time."
+    storeUnavailable(code)
+  }
+
   Process {
     id: seenProc
     property bool superseded: false
     property bool launched: false
     environment: root.storeEnvironment
-    onExited: launched = false
-    onRunningChanged: if (!running && launched)
+    onExited: function (code, status) {
       launched = false
+      root.finishReadSeen(code, status)
+    }
+    onRunningChanged: if (!running && launched) {
+      launched = false
+      root.finishReadSeen(1, 0)
+    }
     stdout: StdioCollector {
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text)
-          if (!seenProc.superseded && data.ok === true && Number.isSafeInteger(data.seen) && data.seen >= 0)
-            root.lastSeen = data.seen
-        } catch (e) {}
-      }
+      id: seenOutput
     }
   }
 

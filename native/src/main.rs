@@ -38,7 +38,7 @@
 //!   command waits for the lock as long as it takes.
 //! - `seen [STAMP]` → `{"ok":true,"seen":<stamp>}` (reads, or writes
 //!   `STAMP\n`); errors "seen must be a millisecond timestamp", "could not
-//!   save seen"; `unread` → `{"ok":true,"unread":N}`
+//!   save seen", "could not read seen"; `unread` → `{"ok":true,"unread":N}`
 //! - `seed [N]` → `{"ok":true,"seeded":N}`; `backfill` →
 //!   `{"ok":true,"filled":N}`; `prune` → `{"ok":true,"pruned":true}`
 //! - `watch` → archived rows (each the row's own line) and events, one per
@@ -46,6 +46,8 @@
 //!   `{"event":"seenChanged"}`, `{"event":"pruned","keys":[…]}` (Foamy keys
 //!   dropped by retention, at most 1,000 per event, not for stock),
 //!   `{"event":"rewatch"}` (a missing source directory appeared; exit 0).
+//!   With `--ack-removals`, each `r` byte on stdin gets a `removalsDrained`
+//!   event after all rows emitted before that request.
 //!   It runs `LC_ALL=C inotifywait -m -e close_write -e moved_to -e delete
 //!   -e create -e delete_self -e move_self --format '%e|%w%f' <paths>` on the
 //!   store, the source, history, state and handled directories (missing
@@ -193,7 +195,7 @@ fn run(args: Vec<String>) -> ExitCode {
             or_fail(sync(&mut store));
             print_line(r#"{"ok":true,"synced":true}"#);
         }
-        "watch" => watch::run(&mut store),
+        "watch" => watch::run(&mut store, arg(1) == Some("--ack-removals")),
         "list" => {
             or_fail(store.ensure());
             or_fail(store.request(
@@ -250,11 +252,8 @@ fn run(args: Vec<String>) -> ExitCode {
             or_fail(store.ensure());
             match arg(1) {
                 Some(stamp) => {
-                    if stamp.contains('\n')
-                        || json::parse(stamp.as_bytes(), json::Dialect::Jq).is_none()
-                    {
-                        fail("seen must be a millisecond timestamp");
-                    }
+                    let stamp = store::seen_stamp(stamp.as_bytes())
+                        .unwrap_or_else(|| fail("seen must be a millisecond timestamp"));
                     // A stamp that never reached disk is lost at the next
                     // start (the badge counts seen rows as new again), so
                     // the caller hears it failed instead of `ok`.
@@ -263,7 +262,10 @@ fn run(args: Vec<String>) -> ExitCode {
                     }
                     print_line(&format!("{{\"ok\":true,\"seen\":{stamp}}}"));
                 }
-                None => print_line(&format!("{{\"ok\":true,\"seen\":{}}}", store.seen())),
+                None => {
+                    let stamp = store.seen().unwrap_or_else(|_| fail("could not read seen"));
+                    print_line(&format!("{{\"ok\":true,\"seen\":{stamp}}}"));
+                }
             }
         }
         "unread" => {

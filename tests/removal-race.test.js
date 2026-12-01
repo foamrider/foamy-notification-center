@@ -13,6 +13,7 @@ function service() {
     removeBatchSize: 200, removeQueueLimit: 20000,
     pendingRemovalKeys: [], activeRemovalKeys: [], removalError: "",
     removeErrors: { text: "" },
+    watchProc: {launched: false, running: false, write() {}}, drainingRemovalBatches: [], drainingRemovalCount: 0,
     removeProc: { running: false, launched: false, command: [] },
     entriesReset() {}, entryAdded() {}, storeCommand(args) { return args }, storeUnavailable() { return false },
     Quickshell: { execDetached() {} },
@@ -20,7 +21,7 @@ function service() {
     searchQuery: "", entriesQuery: "", listLimit: 500, hasMore: false, unreadSource: [], reloadArchive: { restart() {} }
   })
   context.root = context
-  for (const name of ["remove", "removeMany", "startRemoval", "finishRemoval", "finishClear", "absorb", "absorbUnread", "visibleEntries"]) {
+  for (const name of ["remove", "removeMany", "startRemoval", "finishRemoval", "retireRemovalBatches", "finishClear", "absorb", "absorbUnread", "visibleEntries"]) {
     const start = source.indexOf(`  function ${name}(`)
     assert.notEqual(start, -1, name)
     const end = source.indexOf("\n  }", start) + 4
@@ -68,19 +69,17 @@ test("failed dismissal releases only failed tombstones and reloads for retry", (
   const failed = { key: "300-1", timestamp: 300 }
   const removed = { key: "200-1", timestamp: 200 }
   state.entries = [failed, removed]
-  state.remove(removed.key)
-  state.removeProc.running = false
-  state.remove(failed.key)
-  state.removeProc.running = false
+  state.watchProc = {launched: true, running: true, write() {}}
+  state.removeProc = require("./qml-process.cjs").processFixture(source, "removeProc", state, {})
+  state.releaseNotificationActions = () => {}
   let reloads = 0
   state.load = () => { reloads++; state.entries = state.visibleEntries([failed, removed]) }
   state.removeErrors = { text: "Read-only archive" }
   state.console = { warn() {} }
-  state.exitCode = 1
-  state.exitStatus = 0
-  const start = source.indexOf("    onExited: function (exitCode, exitStatus) {", source.indexOf("    id: removeProc"))
-  const end = source.indexOf("\n    }", start)
-  vm.runInContext(source.slice(source.indexOf("{", start) + 1, end), state)
+  state.remove(removed.key)
+  state.remove(failed.key)
+  state.removeProc.exit(0, 0)
+  state.removeProc.exit(1, 0)
   assert.equal(reloads, 1)
   assert.match(state.removalError, /Try again/)
   assert.deepEqual(Array.from(state.entries, entry => entry.key), [failed.key])
@@ -88,6 +87,72 @@ test("failed dismissal releases only failed tombstones and reloads for retry", (
   assert.equal(state.removedKeys[removed.key], true)
   state.remove(failed.key)
   assert.deepEqual(Array.from(state.removeProc.command), ["remove", failed.key])
+})
+
+test("a failed first dismissal batch remains visible after the final batch succeeds", () => {
+  const state = service()
+  const keys = Array.from({length: 201}, (_, i) => `${i + 1}-1`)
+  state.removeProc = require("./qml-process.cjs").processFixture(source, "removeProc", state, {})
+  state.load = () => {}
+  state.releaseNotificationActions = () => {}
+  state.removeMany(keys)
+  state.removeProc.exit(1, 0)
+  assert.deepEqual(Array.from(state.removeProc.command), ["remove", keys[200]])
+  assert.match(state.removalError, /Try again/)
+  state.removeProc.exit(0, 0)
+  assert.match(state.removalError, /Try again/)
+  state.remove(keys[0])
+  assert.equal(state.removalError, "", "a new dismissal starts with a fresh status")
+})
+
+test("completed dismissals drain in order during the same watcher session", () => {
+  const state = service()
+  let barriers = 0
+  state.watchProc = { launched: true, running: true, write() { barriers++ } }
+  state.releaseNotificationActions = () => {}
+  state.removeProc = require("./qml-process.cjs").processFixture(source, "removeProc", state, {})
+  const list = require("./qml-process.cjs").block(source, "listProc")
+  const at = list.indexOf("onStreamFinished: {")
+  const finishList = list.slice(list.indexOf("{", at), list.indexOf("\n      }", at) + 8)
+  state.listQuery = ""
+  state.differsFrom = () => true
+  for (let i = 0; i < 500; i++) {
+    const rows = [1, 2].map(id => ({key: `${i}-${id}`, timestamp: i}))
+    for (const row of rows) state.absorb(JSON.stringify(row))
+    state.listRevision = state.archiveRevision
+    for (const row of rows) {
+      state.remove(row.key)
+      state.removeProc.exit(0, 0)
+    }
+    assert.equal(barriers, (i + 1) * 2, "each successful write requests a watcher acknowledgment")
+    state.absorb(JSON.stringify(rows[0]))
+    state.absorb('{"event":"removalsDrained"}')
+    state.absorb(JSON.stringify(rows[1]))
+    assert.equal(state.entries.length, 0, "an older watcher row from either batch stays hidden")
+    state.absorb('{"event":"removalsDrained"}')
+    assert.equal(Object.keys(state.removedKeys).length, 0, "the session no longer retains drained keys")
+    state.text = JSON.stringify(rows)
+    vm.runInContext("(function() " + finishList + ")()", state)
+    assert.equal(state.entries.length, 0, "an older list stays invalid after both watcher acknowledgments")
+    assert.equal(state.unreadSource.length, 0)
+  }
+})
+
+test("a stalled watcher bounds retained keys and its exit releases capacity", () => {
+  const {processFixture} = require("./qml-process.cjs")
+  const state = service()
+  state.removeQueueLimit = 2
+  state.watchProc = processFixture(source, "watchProc", state, {launched:true, running:true, write() {}})
+  state.removeProc = processFixture(source, "removeProc", state, {})
+  state.releaseNotificationActions = () => {}
+  state.scheduleWatchRestart = () => {}
+  state.removeMany(["1-1", "1-2"])
+  state.removeProc.exit(0, 0)
+  assert.equal(state.removeMany(["1-3"]), false)
+  state.watchProc.exit(1, 0)
+  assert.equal(state.removeMany(["1-3"]), true)
+  state.removeProc.exit(0, 0)
+  assert.deepEqual(Object.keys(state.removedKeys), [], "a stopped watcher cannot replay the next dismissal")
 })
 
 test("callback cleanup runs only after durable dismissal and batches exact keys, one batch at a time", () => {

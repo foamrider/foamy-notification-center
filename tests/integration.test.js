@@ -466,6 +466,48 @@ test('a rewatch after a source directory appears keeps its pruned events',async 
  const pruned=events.filter(e=>e.event==='pruned').flatMap(e=>e.keys)
  assert.deepEqual(pruned,[`${now-8999}-1`],'the dropped Foamy key reaches the service for releaseHistory')
 })
+test('a missing seen stamp is zero and invalid or unreadable stamps fail', t => {
+ const f = fixture(t), seen = path.join(f.store, 'seen')
+ assert.deepEqual(f.run('seen'), {ok:true, seen:0})
+ for (const [value, expected] of [['0',0], ['9007199254740991',Number.MAX_SAFE_INTEGER], [' 1.7300e3\n',1730]]) {
+  fs.writeFileSync(seen, value)
+  assert.equal(f.run('seen').seen, expected)
+ }
+ for (const value of ['', 'broken', '01', 'true', '-2', '1.5', '1e-99999', '9007199254740991.1', '9007199254740992', '5\n6', ' '.repeat(4096)+'1']) {
+  fs.writeFileSync(seen, value)
+  const result = helper.spawnSync(['seen'], {env:f.env, encoding:'utf8', timeout:5000})
+  assert.equal(result.status, 1, 'malformed seen file of length ' + value.length)
+  assert.deepEqual(JSON.parse(result.stdout), {ok:false, error:'could not read seen'})
+ }
+ fs.unlinkSync(seen)
+ fs.mkdirSync(seen)
+ const result = helper.spawnSync(['seen'], {env:f.env, encoding:'utf8', timeout:5000})
+ assert.equal(result.status, 1, 'unreadable seen file')
+ assert.deepEqual(JSON.parse(result.stdout), {ok:false, error:'could not read seen'})
+})
+
+test('watch acknowledges a durable removal after its older rows', {timeout:5000}, async t => {
+ const f = fixture(t), now = Date.now(), key = now + '-1'
+ const watch = helper.spawn(['watch', '--ack-removals'], {env:f.env})
+ t.after(() => watch.kill())
+ const lines = require('node:readline').createInterface({input:watch.stdout})[Symbol.asyncIterator]()
+ async function readUntil(match) {
+  for (;;) {
+   const line = await lines.next()
+   assert.equal(line.done, false, 'watch exited before acknowledgment')
+   const event = JSON.parse(line.value)
+   if (match(event)) return
+  }
+ }
+ await readUntil(event => event.event === 'storeChanged')
+ fs.writeFileSync(path.join(f.source, key + '.json'), JSON.stringify({timestamp:now, app:'Test', summary:'Before'}))
+ await readUntil(event => event.key === key)
+ f.run('remove', key)
+ watch.stdin.write('r')
+ await readUntil(event => event.event === 'removalsDrained')
+ assert.deepEqual(f.run('list'), [])
+})
+
 test('storeEnvironment drives the real helper across list, seen, remove and clear, and seen/mark processes settle on failed starts',t=>{
  const f=fixture(t),source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
  const {processFixture}=require('./qml-process.cjs')
@@ -495,11 +537,12 @@ test('storeEnvironment drives the real helper across list, seen, remove and clea
  const commands=[]
  const ctx=vm.createContext({Date:{now:()=>clock},String,helperUnavailable:false,lastSeen:0,seenPending:0,seenError:'',storeUnavailable:()=>false,storeCommand:a=>a})
  ctx.root=ctx
- for(const name of ['readSeen','markSeen','startMarkSeen','finishMarkSeen']) vm.runInContext(take(name),ctx)
+ for(const name of ['readSeen','finishReadSeen','markSeen','startMarkSeen','finishMarkSeen']) vm.runInContext(take(name),ctx)
+ ctx.seenOutput={text:''}
  ctx.seenProc=processFixture(source,'seenProc',ctx,{})
  ctx.markProc=processFixture(source,'markProc',ctx,{})
  Object.defineProperty(ctx.markProc,'command',{get(){return this._cmd||[]},set(v){this._cmd=Array.from(v);commands.push(this._cmd[1])}})
- ctx.readSeen();assert.equal(ctx.seenProc.launched,true);ctx.seenProc.failStart();assert.equal(ctx.seenProc.launched,false)
+ ctx.readSeen();assert.equal(ctx.seenProc.launched,true);ctx.seenProc.failStart();assert.equal(ctx.seenProc.launched,false);assert.match(ctx.seenError,/last-seen/)
  ctx.markSeen();clock=20;ctx.markSeen()
  assert.deepEqual(commands,['10']);assert.equal(ctx.lastSeen,0)
  ctx.markProc.exit(0,0)
@@ -508,15 +551,17 @@ test('storeEnvironment drives the real helper across list, seen, remove and clea
  ctx.readSeen()
  ctx.markProc.exit(0,0)
  assert.equal(ctx.lastSeen,20)
- const readBlock=require('./qml-process.cjs').block(source,'seenProc')
- const readAt=readBlock.indexOf('onStreamFinished: {')
- const deliverSeen=stamp=>{
-  ctx.text=JSON.stringify({ok:true,seen:stamp})
-  vm.runInContext(readBlock.slice(readBlock.indexOf('{',readAt),readBlock.indexOf('\n      }',readAt)+8),ctx)
-  ctx.seenProc.exit(0,0)
+ const deliverSeen = (stamp, code = 0) => {
+  ctx.seenOutput.text = JSON.stringify({ok:true, seen:stamp})
+  ctx.seenProc.exit(code, 0)
  }
  deliverSeen(5);assert.equal(ctx.lastSeen,20)
  ctx.readSeen();deliverSeen(25);assert.equal(ctx.lastSeen,25)
+ for (const [text, code] of [['{"ok":false,"error":"could not read seen"}',1], ['{}',0], ['{"ok":true,"seen":0}',1]]) {
+  ctx.readSeen();ctx.seenOutput.text=text;ctx.seenProc.exit(code,0)
+  assert.equal(ctx.lastSeen,25);assert.match(ctx.seenError,/read the last-seen time/i)
+ }
+ ctx.readSeen();deliverSeen(25);assert.equal(ctx.seenError,'')
  // The failed start runs the newer queued stamp once; its failure stays retryable.
  clock=30;ctx.markSeen();clock=40;ctx.markSeen()
  ctx.markProc.failStart();assert.deepEqual(commands,['10','20','30','40']);assert.equal(ctx.markProc.launched,true)
@@ -547,12 +592,12 @@ function watchService(clock) {
  const source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
  const take=name=>{const start=source.indexOf(`  function ${name}(`);assert.ok(start>=0,name);return source.slice(start,source.indexOf('\n  }',start)+4)}
  const ctx=vm.createContext({FoamyNative:require('../kit/node-loader.cjs').load('FoamyNative'),console:{warn(){ctx.warnings++}},warnings:0,
-  helperUnavailable:false,loadError:'',sourceRestartPending:false,archiveRevision:0,removedKeys:{},entries:[],JSON,String,
+  helperUnavailable:false,loadError:'',sourceRestartPending:false,archiveRevision:0,drainingRemovalBatches:[],drainingRemovalCount:0,removedKeys:{},entries:[],JSON,String,
   reloadArchive:{restart(){}},restarts:[],restartWatch:{interval:30000,restart(){ctx.restarts.push(ctx.restartWatch.interval)}}})
  ctx.root=ctx
  for(const name of ['watchBackoffMs','watchBackoffMaxMs','watchStableMs']) ctx[name]=Number(source.match(new RegExp('property int '+name+': ([0-9]+)'))[1])
  ctx.watchStartedAt=0
- for(const name of ['storeUnavailable','scheduleWatchRestart','absorb']) vm.runInContext(take(name),ctx)
+ for(const name of ['storeUnavailable','scheduleWatchRestart','retireRemovalBatches','absorb']) vm.runInContext(take(name),ctx)
  ctx.watchProc=processFixture(source,'watchProc',ctx,{Date:{now:()=>clock.now}})
  // What the restartWatch Timer runs when it fires.
  ctx.sourceKind='stock'
