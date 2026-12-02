@@ -20,7 +20,11 @@ Item {
   property string fontFamily: FoamyStyle.fontFamily
   signal toggleRequested
   signal removeRequested
+  // A click: the pointer takes the cursor from the keys.
   signal pointerUsed
+  // The pointer over the header, at `scenePosition` in the window; the
+  // panel decides whether it moved (see Panel.pointerHovered).
+  signal pointerHovered(point scenePosition)
 
   implicitHeight: Math.max(Style.space(root.compact ? 32 : 44), labels.implicitHeight + Style.space(root.compact ? 8 : 20))
   readonly property bool expandable: group.entries.length > 1
@@ -39,14 +43,17 @@ Item {
   HoverHandler {
     id: hover
     onHoveredChanged: if (hovered)
-      root.pointerUsed()
+      root.pointerHovered(point.scenePosition)
+    onPointChanged: if (hovered)
+      root.pointerHovered(point.scenePosition)
   }
   StackFrame {
+    id: frame
     anchors.fill: parent
     first: true
     critical: root.group.critical
     foreground: root.foreground
-    fill: Qt.tint(Commons.Color.popups.background, Util.alpha(root.foreground, 0.055))
+    fill: frame.headerFill
   }
   Rectangle {
     anchors.fill: headingMouse
@@ -73,6 +80,7 @@ Item {
     anchors.verticalCenter: parent.verticalCenter
     width: Style.space(root.compact ? 14 : 22)
     height: width
+    clip: true
     Image {
       id: appIcon
       objectName: "notificationAppIcon"
@@ -99,7 +107,8 @@ Item {
       anchors.centerIn: parent
       visible: appIcon.status !== Image.Ready && faviconIcon.status !== Image.Ready
       textFormat: Text.PlainText
-      text: root.group.glyph || root.group.app.charAt(0).toUpperCase()
+      text: root.group.glyph || (root.group.app ? String.fromCodePoint(root.group.app.codePointAt(0)).toUpperCase() : "")
+      maximumLineCount: 1
       color: root.foreground
       font.family: root.fontFamily
       font.pixelSize: FoamyStyle.font.body
@@ -115,6 +124,7 @@ Item {
     textFormat: Text.PlainText
     text: root.group.app === "Unknown app" ? FoamyI18n.t("Unknown app") : (root.group.label || root.group.app)
     elide: Text.ElideRight
+    maximumLineCount: 1
     color: root.foreground
     font.family: root.fontFamily
     font.pixelSize: FoamyStyle.font.body
@@ -136,6 +146,7 @@ Item {
     Text {
       textFormat: Text.PlainText
       text: FoamyI18n.number(root.group.entries.length) + " · " + CenterText.relativeTime(root.group.timestamp, root.now, FoamyI18n.t)
+      maximumLineCount: 1
       color: Util.alpha(root.foreground, 0.65)
       font.family: root.fontFamily
       font.pixelSize: FoamyStyle.font.bodySmall
@@ -143,12 +154,18 @@ Item {
   }
   FoamyAction {
     id: dismiss
+    objectName: "notificationStackDismiss"
     anchors.right: parent.right
     anchors.rightMargin: Style.space(6)
     anchors.verticalCenter: parent.verticalCenter
     iconName: "x"
     foreground: root.foreground
     hasCursor: root.dismissHasCursor
+    // Only the keys put the cursor here (the pointer hides it): the keys' border.
+    cursorByKeys: true
+    // The pointer can reach the button without entering the header anew.
+    onHoveredChanged: if (hovered)
+      root.pointerHovered(hover.point.scenePosition)
     opacity: hover.hovered || root.hasCursor ? 1 : 0
     tooltipText: FoamyI18n.t(root.group.entries.length === 1 ? "Dismiss 1 notification" : "Dismiss %1 notifications", root.group.entries.length)
     onClicked: {

@@ -11,15 +11,16 @@ Column {
   id: root
   required property var settings
   required property var popupSettings
+  property QtObject centerQueue: null
   property bool popupAvailable: false
   property bool popupInstalled: false
   property bool loading: false
-  property bool saving: false
   // The enclosing FoamySettingsPage, to keep focused fields visible.
   property Item page: null
   signal save(string scope, string key, var value)
-  // The panel reports a save that failed (Panel.finishPreference(false)).
-  signal saveFailed(string scope, string key)
+  // The panel reports a save that failed (Panel.finishPreference(false)),
+  // with the value it could not save.
+  signal saveFailed(string scope, string key, var value)
   spacing: FoamyStyle.sectionGap
 
   function current(scope, key) {
@@ -73,7 +74,6 @@ Column {
           required property var modelData
           readonly property string scope: section.modelData.scope
           width: section.width
-          enabled: !root.saving
           sourceComponent: modelData.type === "boolean" ? toggleField : modelData.type === "enum" ? choiceField : numberField
 
           Component {
@@ -89,11 +89,14 @@ Column {
             id: choiceField
             // Short choices: the settings row form (label on the start, dropdown on the end).
             FoamyDropdown {
+              id: choiceEditor
               objectName: field.scope + "-" + field.modelData.key
               width: field.width
               compact: true
               label: FoamyI18n.t(field.modelData.label)
               value: String(root.current(field.scope, field.modelData.key))
+              queue: field.scope === "center" ? root.centerQueue : null
+              queueKey: field.scope === "center" ? field.modelData.key : ""
               options: field.modelData.options.map(function (option) {
                 return {
                   value: option,
@@ -102,6 +105,17 @@ Column {
               })
               onChanged: function (next) {
                 root.save(field.scope, field.modelData.key, next)
+              }
+              // A failed save leaves `value` as it was: saveFailed() shows it
+              // again instead of the pick. Only for the pick that failed: the
+              // panel saves one value per key at a time, so a newer pick can
+              // still be waiting behind it.
+              Connections {
+                target: root
+                function onSaveFailed(scope, key, failed) {
+                  if (scope === field.scope && key === field.modelData.key && String(failed) === choiceEditor.pickedValue)
+                    choiceEditor.saveFailed()
+                }
               }
             }
           }
@@ -123,8 +137,7 @@ Column {
               to: field.modelData.max
               stepSize: field.modelData.step || 1
               onCommitted: function (next) {
-                if (Preferences.valid(field.scope, field.modelData.key, next))
-                  root.save(field.scope, field.modelData.key, next)
+                root.save(field.scope, field.modelData.key, next)
               }
               // A failed save leaves `value` as it was: saveFailed() shows the
               // stored value again (keeping a newer draft) and lets the same

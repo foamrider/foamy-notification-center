@@ -1,4 +1,4 @@
-// foamy-kit 0.9.0 97a4a7966d219cd634cfb99398e155cc5aebf69e1d948911de44fa2fb8a3d936 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.17.1 818ed73e20fd425d2c6765c993319d009aa9a2a06168d7dac6b437f858f7f8a7 — do not edit; change foamy-kit and run sync
 import QtQuick
 import QtQuick.Controls
 import qs.Commons
@@ -11,12 +11,40 @@ import qs.Ui
 // panel's mirroring), and an optional label delegate.
 //
 // `value` belongs to the caller: bind it to the setting. Selecting an option
-// emits changed(value) and never assigns `value` (upstream does, which
-// destroys the caller's binding, and since popup bodies are kept between
-// opens, later changes to the setting would stop showing). Until the
+// emits changed(value, serial) and never assigns `value` (upstream does,
+// which destroys the caller's binding, and since popup bodies are kept
+// between opens, later changes to the setting would stop showing). Each
+// pick gets a new `serial` (a handler may take `value` only). Until the
 // caller's binding catches up, the pick is shown (`shownValue`); it gives way
-// as soon as `value` changes, the list is reopened, or after pickHoldMs. A
-// caller that wants an uncontrolled dropdown handles changed() itself.
+// as soon as `value` changes, `value` itself is picked, the list is
+// reopened, saveFailed() is called, or after pickHoldMs. When the save fails
+// without changing `value`, call saveFailed() so the saved value shows again
+// at once. A caller whose saves
+// end one by one (quick picks, each its own save) passes the pick's serial,
+// saveFailed(serial): only that pick gives way, so a newer pick, even of
+// the same value, stays on show while its own save runs.
+//   onChanged: function (v, serial) { service.setMode(v, function (ok) { if (!ok) modeDropdown.saveFailed(serial) }) }
+// With a FoamyPrefsQueue, link the dropdown to the queue and its key:
+//   FoamyDropdown { value: prefs.value("mode"); queue: prefs; queueKey: "mode"; onChanged: function (v) { prefs.save("mode", v) } }
+// It then ends its pick by itself when the queue refuses the pick's save,
+// whatever value onChanged saves for the option (`v === "hide"` as well as
+// `v`): at once when save() refuses the pick before any value is pending
+// (it returns false: a value the schema rejects, a kept invalid stored
+// array, a widget with no bar entry), and when a pick that waited behind a
+// running save is refused as it runs (the bar entry, the schema or the
+// stored list changed meanwhile), which only failed() reports. A refusal
+// of another key, or of another save of the key (an older pick's save that
+// fails while this pick's waits), leaves it. A CLI save that fails later
+// rolls `value` back, which ends the hold by itself; a `value` bound to the
+// stored settings has nothing to roll back, and the link ends the hold.
+// Another object with a failed(key, value, error) signal can be the queue
+// too; without FoamyPrefsQueue's state the link ends the pick only for a
+// failure that names the option's value. The link expects save() inside
+// onChanged: a save made later that the queue refuses at once, while it
+// runs another save, does not end the pick.
+// Without the link, call saveFailed() when save() returns false:
+//   onChanged: function (v) { if (!prefs.save("mode", v)) modeDropdown.saveFailed() }
+// A caller that wants an uncontrolled dropdown handles changed() itself.
 //
 // Compact form (`compact: true`), for short choices in settings (enums,
 // intervals; DESIGN.md "Short values use the row form"): one row like a
@@ -92,34 +120,99 @@ Item {
   // Emits `hovered(bool)` on pointer enter/leave so the panel can keep
   // its cursor state in sync with the mouse.
   property bool hasCursor: false
+  // The keys moved the cursor here (FoamyCursor.byKeys): the trigger's
+  // border in the accent, at the cursor border's width (nothing moves).
+  // Focus keeps its own look.
+  property bool cursorByKeys: false
 
   // popupOpen + open()/close()/toggle() let a parent panel know when the
   // dropdown owns keys (its embedded ListView is active) and suspend its
   // own keyCatcher so j/k inside the popup don't double-drive the panel
-  // cursor.
+  // cursor. A disabled dropdown (its own `enabled` or a parent's) closes its
+  // list and open() opens none: the list lives in the window's overlay, out
+  // of the disabled tree, and would still take keys and clicks.
   readonly property bool popupOpen: popup.opened
   function open() {
-    popup.open()
+    if (enabled)
+      popup.open()
   }
+  onEnabledChanged: if (!enabled)
+    popup.close()
   // Pick an option as the list does: show it and emit changed(), without
-  // touching `value`.
+  // touching `value`. Each pick gets the next serial. A pick of `value`
+  // holds nothing; it ends the hold of an older pick, so `value` shows.
   function select(v) {
     v = String(v)
+    var serial = ++_pickCount
     if (v !== value) {
       pickedValue = v
       pickHeld = true
+      _heldSerial = serial
       pickHold.restart()
+    } else {
+      pickHold.stop()
+      pickHeld = false
     }
-    changed(v)
+    _savingSerial = serial
+    changed(v, serial)
+    _savingSerial = 0
+  }
+  // Tell the dropdown a pick was not saved: it shows `value` again. With the
+  // serial changed() passed, only while that pick is on show (a newer pick,
+  // perhaps of the same value, waits on its own save); without one, the
+  // pick on show goes, whichever it is.
+  function saveFailed(serial) {
+    if (serial !== undefined && serial !== _heldSerial)
+      return
+    pickHold.stop()
+    pickHeld = false
+  }
+  // The serial of the newest pick, and of the pick on show.
+  property int _pickCount: 0
+  property int _heldSerial: 0
+  // The pick whose changed() is running, else 0.
+  property int _savingSerial: 0
+
+  // Optional link to the FoamyPrefsQueue the caller saves through (or any
+  // object with its failed(key, value, error) signal) and the key it saves:
+  // a refusal of that key ends the pick's hold by itself (see the header).
+  property QtObject queue: null
+  property string queueKey: ""
+  Connections {
+    target: root.queue
+    ignoreUnknownSignals: true
+    function onFailed(key, failedValue) {
+      if (root.queueKey === "" || key !== root.queueKey)
+        return
+      // During changed() it is that pick, which save() refuses (it returns
+      // false): whatever the caller made of the value.
+      if (root._savingSerial !== 0)
+        root.saveFailed(root._savingSerial)
+      else if (root.pickHeld && root._heldPickRefused(root.queue, key, failedValue))
+        root.saveFailed(root._heldSerial)
+    }
+  }
+  // Whether a later refusal of `key` is the held pick's own. A
+  // FoamyPrefsQueue tells by its state, whatever value the caller saved:
+  // it is, unless the queue still runs a save (save() refused another
+  // value at once) or keeps a save of the key waiting (an older save of
+  // the key failed, and this pick's waits behind it). Another queue has
+  // only failed(): the value it names must be the pick's.
+  function _heldPickRefused(queue, key, failedValue) {
+    if (typeof queue.saving !== "boolean" || !Array.isArray(queue.waiting))
+      return String(failedValue) === root.pickedValue
+    return !queue.saving && !queue.waiting.some(function (item) {
+      return item.key === key
+    })
   }
   function close() {
     popup.close()
   }
   function toggle() {
-    popup.opened ? popup.close() : popup.open()
+    popup.opened ? popup.close() : open()
   }
 
-  signal changed(string value)
+  signal changed(string value, int serial)
   signal hovered(bool isHovered)
 
   function optionValue(o) {
@@ -254,7 +347,16 @@ Item {
 
       readonly property bool _focused: trigger.activeFocus
       readonly property bool _hot: triggerHover.hovered || root.hasCursor
-      readonly property var _borderSpec: Border.controlSpec(trigger._focused ? "focus" : (trigger._hot ? "hover-cursor" : "normal"), root.foreground, root.accent)
+      readonly property var _borderSpec: !trigger._focused && root.hasCursor && root.cursorByKeys ? _keysBorder : Border.controlSpec(trigger._focused ? "focus" : (trigger._hot ? "hover-cursor" : "normal"), root.foreground, root.accent)
+      readonly property var _keysBorder: ({
+          "color": root.accent,
+          "widths": Border.controlWidths("hover-cursor"),
+          "gradient": {
+            "colors": [],
+            "angle": 0,
+            "enabled": false
+          }
+        })
 
       color: Style.controlFill(trigger._focused, trigger._hot, root.foreground, root.accent)
       borderSpec: _borderSpec
@@ -264,9 +366,23 @@ Item {
       Accessible.name: root.Accessible.name !== "" ? root.Accessible.name : root.label
       Accessible.description: root.description
 
+      // While the keys drew the cursor (`cursorByKeys`), a real pointer
+      // move inside reports the pointer again (hovered(true)), as entering
+      // does. A scene position that changed: Qt re-sends hover when items
+      // move under a resting pointer, which is no move.
       HoverHandler {
         id: triggerHover
-        onHoveredChanged: root.hovered(hovered)
+        property point scenePoint
+        onHoveredChanged: {
+          scenePoint = point.scenePosition
+          root.hovered(hovered)
+        }
+        onPointChanged: {
+          const at = point.scenePosition
+          if (hovered && root.cursorByKeys && (at.x !== scenePoint.x || at.y !== scenePoint.y))
+            root.hovered(true)
+          scenePoint = at
+        }
       }
 
       Keys.onPressed: function (event) {

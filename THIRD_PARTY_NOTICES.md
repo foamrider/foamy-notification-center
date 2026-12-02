@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-notification-center-helper`
 
-- `bin/aarch64/foamy-notification-center-helper`: sha256 `b39cf346f5eee2a0f73d5684481345f92f79d30292e766f073419f860e1b7f86`
-- `bin/x86_64/foamy-notification-center-helper`: sha256 `69360c53fc5be30e5621fd77676de74132388245bee02bf9a7b69aa3ca87d8a2`
-- `native/native.pin`: source `ae2235fafb32a1eb058b4e21c75c8744fdbf8046202105dfbc560aa56b6ab386`, toolchain 1.99.1
+- `bin/aarch64/foamy-notification-center-helper`: sha256 `57becbfbf5579d5291c3ecff6530dd9b71f99578459e504f21414d05d88e3ce1`
+- `bin/x86_64/foamy-notification-center-helper`: sha256 `60da0c01bd99025982601485a76f1bf2c0ac222e8c7e23d69ff2dd8770ace244`
+- `native/native.pin`: source `95d5d7a347fd69552aa7ec7087079c949fb617ed496d2d449f8fcb9818c938d6`, toolchain 1.99.1
 
 ### Crates linked into `foamy-notification-center-helper`
 
@@ -43,7 +43,7 @@ First-party crates (not third-party code, listed for completeness):
 
 | Crate | Version | Source | License | Arches | Notices |
 |---|---|---|---|---|---|
-| foamy-helper | 0.1.2 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N10](#n10) |
+| foamy-helper | 0.1.3 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N10](#n10) |
 | foamy-notification-center-helper | 0.1.0 | `native/` (this plugin) | MIT | both | `LICENSE` |
 
 ### Toolchain code linked into `foamy-notification-center-helper`
@@ -688,7 +688,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### N10
 
-Shipped by: foamy-helper 0.1.2 (foamy-kit's LICENSE).
+Shipped by: foamy-helper 0.1.3 (foamy-kit's LICENSE).
 
 ```text
 MIT License

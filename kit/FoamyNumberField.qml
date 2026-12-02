@@ -1,4 +1,4 @@
-// foamy-kit 0.9.0 9e5bd4a934de4279686019163e44ddc3d3f4a7e6f3635f7bb64703a24c1931a6 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.17.1 cafaa5756e1f001328ddccb77202af8a4f308471dbb55532c44c23df6df67bf9 — do not edit; change foamy-kit and run sync
 import QtQuick
 import QtQuick.Layouts
 
@@ -20,12 +20,17 @@ import QtQuick.Layouts
 // - Enter or focus-out: commits only a valid, changed number (emits
 //   committed(v) once); an unchanged draft just goes back to showing `value`.
 //   An invalid draft shows `invalidText`; Enter keeps the draft to fix,
-//   focus-out restores `value`.
+//   focus-out restores `value`. Hiding the field is a focus-out; shown
+//   again, it has no error. A destroyed field commits nothing: a page that
+//   a Loader unloads loses its draft. Keep a settings page loaded while it
+//   can show again (FoamyPopup keeps its body), or move the focus away
+//   before it unloads.
 // - Escape: restores `value` and stays on the page (the key is consumed, so
 //   FoamySettingsPage doesn't go back). Up/Down step the
 //   draft by stepSize within from..to.
 // - Accepts the language's digits and decimal mark (Danish "2,5", Arabic
-//   "٤٢"). RTL mirrors the row; set hasCursor from the panel's FoamyCursor.
+//   "٤٢"). RTL mirrors the row; set hasCursor from the panel's FoamyCursor
+//   (and `cursorByKeys: cursor.byKeys` for the keys' accent border).
 //
 // Compact form, for short values (a 2-digit percentage, a °C margin): the
 // label on the reading start, a narrow field sized to the longest value
@@ -55,6 +60,9 @@ Item {
   property real unitWidth: compact ? FoamyStyle.unitWidthCompact : FoamyStyle.unitWidth
   property bool reserveUnit: false
   property bool hasCursor: false
+  // The keys moved the cursor here (FoamyCursor.byKeys): the field's
+  // border in the accent (SafeTextField.cursorByKeys).
+  property bool cursorByKeys: false
   property bool compact: false
   // Characters the compact field is sized for (digits, sign, decimal mark).
   property int compactDigits: Math.max(format(Math.abs(to)).length + (to < 0 ? 1 : 0), format(Math.abs(from)).length + (from < 0 ? 1 : 0), 1)
@@ -70,7 +78,8 @@ Item {
   property bool hasCommitted: false
 
   // A refused paste (too large, timed out, not plain text): shown in the
-  // field's error line and emitted for callers with their own error area.
+  // field's error line, in place of the draft's error, and emitted for
+  // callers with their own error area.
   signal pasteFailed(string message)
   signal committed(real value)
 
@@ -124,6 +133,8 @@ Item {
   // (unless a newer draft is being edited) and the same input can be
   // committed again. Wire it to the save's failure, e.g.
   // FoamyPrefsQueue.onFailed: if (key === "x") field.saveFailed()
+  // A call inside committed() works too (FoamyPrefsQueue reports a save it
+  // refuses at once there), so it needs no Qt.callLater.
   function saveFailed() {
     lastCommitted = ""
     hasCommitted = false
@@ -149,14 +160,18 @@ Item {
     }
     errorText = ""
     var text = format(v)
-    if (v !== Number(Number(value).toFixed(decimals)) && !(hasCommitted && text === lastCommitted)) {
+    var send = v !== Number(Number(value).toFixed(decimals)) && !(hasCommitted && text === lastCommitted)
+    if (send) {
       lastCommitted = text
       hasCommitted = true
-      committed(v)
     }
+    // Settled before committed(): a saveFailed() inside it (a save that
+    // FoamyPrefsQueue refuses at once) then shows `value` again.
     dirty = false
     // shows the commit until `value` catches up
     field.text = text
+    if (send)
+      committed(v)
     return true
   }
 
@@ -191,6 +206,11 @@ Item {
     if (!dirty)
       show()
   }
+  // Hiding the field ends its edit (SafeTextField drops the focus), which
+  // puts an invalid draft back. Its error was about text that is gone: a
+  // field shown again (a settings page opened again) starts without it.
+  onVisibleChanged: if (visible)
+    errorText = ""
   Component.onCompleted: show()
 
   Column {
@@ -266,6 +286,7 @@ Item {
         Layout.fillWidth: !root.compact
         Layout.preferredWidth: root.compact ? root.compactFieldWidth : -1
         hasCursor: root.hasCursor
+        cursorByKeys: root.cursorByKeys
         translate: FoamyI18n.t
         maximumLength: root.compact ? Math.max(root.compactDigits, 1) + 2 : 24
         horizontalAlignment: root.compact ? Text.AlignRight : Text.AlignLeft
@@ -277,8 +298,12 @@ Item {
           root.lastCommitted = ""
           root.hasCommitted = false
         }
-        onPasteErrorChanged: if (pasteError !== "")
+        // The newest news replaces the draft's error in the line (Enter
+        // with the draft still invalid shows that error again).
+        onPasteErrorChanged: if (pasteError !== "") {
+          root.errorText = ""
           root.pasteFailed(FoamyI18n.t(pasteError))
+        }
         onAccepted: root.commitEdit(false)
         onEditingFinished: if (!field.inputActiveFocus)
           root.commitEdit(true)
@@ -304,6 +329,7 @@ Item {
 
     Text {
       readonly property string message: root.errorText !== "" ? root.errorText : (root.field.pasteError !== "" ? FoamyI18n.t(root.field.pasteError) : "")
+      objectName: "foamyFieldError"
       visible: message !== ""
       width: parent.width
       text: message

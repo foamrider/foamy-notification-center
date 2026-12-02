@@ -37,11 +37,15 @@ Item {
   property bool hasMore: false
   property string searchQuery: ""
   onSearchQueryChanged: reloadArchive.restart()
+  // The search the running read was started with, and the one `entries`
+  // answer. Until a read for a new search ends, the rows answer the old one.
+  property string listQuery: ""
+  property string entriesQuery: ""
   // A list read is running. Paging waits for it: the panel checks again when
   // it ends, so one request never jumps two pages.
   readonly property bool listing: listProc.running
   function loadMore() {
-    if (!hasMore || listLimit >= maxItems || listProc.running)
+    if (entriesQuery !== searchQuery || !hasMore || listLimit >= maxItems || listProc.running)
       return
     listLimit = Math.min(maxItems, listLimit + pageSize)
     load()
@@ -72,8 +76,12 @@ Item {
   property int listRevision: 0
   property int listLoadCount: 0
   property string removalError: ""
+  readonly property int removeBatchSize: 200
+  readonly property int removeQueueLimit: 20000
   property var pendingRemovalKeys: []
   property var activeRemovalKeys: []
+  property var drainingRemovalBatches: []
+  property int drainingRemovalCount: 0
 
   readonly property bool watching: watchProc.running
 
@@ -235,6 +243,12 @@ Item {
   property bool openingFile: false
   signal focusCompleted
 
+  function runFocusCommand(argv) {
+    focusProc.command = ["timeout", "--kill-after=1s", "5s"].concat(argv)
+    focusProc.launched = true
+    focusProc.running = true
+  }
+
   function focusNotification(row, useDefault) {
     if (focusProc.running || !row || !/^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$/.test(String(row.key)))
       return
@@ -247,9 +261,7 @@ Item {
     }
     invokingDefault = true
     // Probe the running daemon, not an installed plugin that may be disabled.
-    focusProc.command = ["omarchy-shell", "foamy.notifications", "invokeDefault", String(row.key)]
-    focusProc.launched = true
-    focusProc.running = true
+    runFocusCommand(["omarchy-shell", "foamy.notifications", "invokeDefault", String(row.key)])
   }
 
   function focusSendingApp() {
@@ -261,10 +273,7 @@ Item {
       return
     }
     var directory = root.omarchyPath || Quickshell.env("OMARCHY_PATH")
-    var helper = decodeURIComponent(Qt.resolvedUrl("bin/focus-notification-app").toString().replace(/^file:\/\//, ""))
-    focusProc.command = ["bash", helper, directory, focusEntry.app.replace(/\./g, "\\.")]
-    focusProc.launched = true
-    focusProc.running = true
+    runFocusCommand(["bash", root.pluginDir + "/bin/focus-notification-app", directory, focusEntry.app.replace(/\./g, "\\.")])
   }
 
   function finishFocus(exitCode, exitStatus, output) {
@@ -282,10 +291,7 @@ Item {
         if (command) {
           invokingDefault = false
           openingFile = true
-          var helper = decodeURIComponent(Qt.resolvedUrl("bin/open-notification-image").toString().replace(/^file:\/\//, ""))
-          focusProc.command = ["bash", helper, command[0] === "omasnap" ? "edit-screenshot" : "view-image", command[1]]
-          focusProc.launched = true
-          focusProc.running = true
+          runFocusCommand(["bash", root.pluginDir + "/bin/open-notification-image", command[0] === "omasnap" ? "edit-screenshot" : "view-image", command[1]])
         } else
           focusSendingApp()
         return
@@ -320,6 +326,8 @@ Item {
     }
     stderr: StdioCollector {}
     onExited: function (exitCode, exitStatus) {
+      if (!launched)
+        return
       launched = false
       root.finishFocus(exitCode, exitStatus, focusOutput.text)
     }
@@ -344,6 +352,24 @@ Item {
     return FoamyNative.command(root.pluginDir, root.helper, args)
   }
 
+  // A failed read keeps rows that answer the same search: they are only
+  // stale. Rows that answer another search, or none, would read as hits of
+  // this one, so they go, and with them the page they said was not the last
+  // (paging would otherwise repeat the failed read at once). A read for a
+  // search the user has left decides nothing about the rows on screen: the
+  // read for the present search is queued behind it (onSearchQueryChanged).
+  function listFailed(message) {
+    if (root.listQuery !== root.searchQuery)
+      return
+    root.loadError = message
+    if (root.entriesQuery === root.listQuery)
+      return
+    root.hasMore = false
+    root.entries = []
+    root.entriesQuery = root.listQuery
+    root.entriesReset()
+  }
+
   function differsFrom(data) {
     return JSON.stringify(data) !== JSON.stringify(entries)
   }
@@ -357,32 +383,37 @@ Item {
     }
     loadPending = false
     listRevision = archiveRevision
+    listQuery = searchQuery
     listLoadCount++
     // One row past the page says whether there is more.
-    listProc.command = root.storeCommand(["list", String(root.listLimit + 1), root.searchQuery])
+    listProc.command = root.storeCommand(["list", String(root.listLimit + 1), root.listQuery])
+    listProc.launched = true
     listProc.running = true
   }
 
   function readSeen() {
     if (seenProc.running || root.helperUnavailable)
       return
+    seenProc.superseded = false
     seenProc.command = root.storeCommand(["seen"])
+    seenProc.launched = true
     seenProc.running = true
   }
 
-  // The stamp is taken when the panel is opened. One opened while a write runs
-  // is kept and written afterwards (it used to be dropped from disk).
-  property string seenPending: ""
+  // Keep the newest requested stamp until a write succeeds. Only the persisted
+  // stamp clears the badge. Reopening retries a failed write.
+  property double seenPending: 0
+  property string seenError: ""
   function markSeen() {
-    var stamp = Date.now()
-    root.lastSeen = stamp
-    if (root.helperUnavailable)
-      return
-    if (markProc.running) {
-      seenPending = String(stamp)
-      return
-    }
-    markProc.command = root.storeCommand(["seen", String(stamp)])
+    seenPending = Math.max(seenPending, Date.now())
+    if (!markProc.running && !root.helperUnavailable)
+      startMarkSeen()
+  }
+
+  function startMarkSeen() {
+    markProc.stamp = seenPending
+    markProc.command = root.storeCommand(["seen", String(markProc.stamp)])
+    markProc.launched = true
     markProc.running = true
   }
 
@@ -394,59 +425,115 @@ Item {
   property var quietRemovalKeys: ({})
 
   function removeMany(keys, handledByPeer) {
-    var queued = pendingRemovalKeys.slice()
+    if (root.helperUnavailable) {
+      removalError = FoamyNative.UNAVAILABLE_TEXT
+      return false
+    }
+    var additions = new Set()
     for (var i = 0; i < keys.length; i++) {
       var key = String(keys[i] || "")
-      if (!key || removedKeys[key])
-        continue
+      if (key && !removedKeys[key])
+        additions.add(key)
+    }
+    if (drainingRemovalCount + pendingRemovalKeys.length + additions.size > removeQueueLimit) {
+      removalError = "Could not dismiss notifications. Try again."
+      return false
+    }
+    if (additions.size === 0)
+      return true
+    if (activeRemovalKeys.length === 0 && pendingRemovalKeys.length === 0)
+      removalError = ""
+    // Admit the whole batch before marking any row as removed.
+    additions.forEach(function (key) {
       removedKeys[key] = true
       if (handledByPeer)
         quietRemovalKeys[key] = true
-      queued.push(key)
-    }
-    if (queued.length === pendingRemovalKeys.length)
-      return
-    // Capture exact keys before watcher updates; later arrivals from the same app survive.
-    pendingRemovalKeys = queued
+    })
+    pendingRemovalKeys = pendingRemovalKeys.concat(Array.from(additions))
     entries = visibleEntries(entries)
     unreadSource = visibleEntries(unreadSource)
     entriesReset()
     startRemoval()
+    return true
   }
 
   function startRemoval() {
     if (removeProc.running || pendingRemovalKeys.length === 0 || root.helperUnavailable)
       return
-    activeRemovalKeys = pendingRemovalKeys
-    pendingRemovalKeys = []
-    removalError = ""
+    activeRemovalKeys = pendingRemovalKeys.slice(0, removeBatchSize)
+    pendingRemovalKeys = pendingRemovalKeys.slice(removeBatchSize)
     removeProc.command = storeCommand(["remove"].concat(activeRemovalKeys))
+    removeProc.launched = true
     removeProc.running = true
+  }
+
+  function finishRemoval(exitCode, exitStatus) {
+    var i, j, p
+    if (exitCode !== 0 || exitStatus !== 0) {
+      // Release failed tombstones so a reload can restore entries for a retry.
+      for (i = 0; i < activeRemovalKeys.length; i++)
+        delete removedKeys[activeRemovalKeys[i]]
+      if (storeUnavailable(exitCode)) {
+        for (p = 0; p < pendingRemovalKeys.length; p++) {
+          delete removedKeys[pendingRemovalKeys[p]]
+          delete quietRemovalKeys[pendingRemovalKeys[p]]
+        }
+        pendingRemovalKeys = []
+        removalError = FoamyNative.UNAVAILABLE_TEXT
+      } else {
+        removalError = "Could not dismiss notifications. Try again."
+        console.warn("Notification dismissal failed:", removeErrors.text)
+        load()
+      }
+    } else {
+      // Invalidate older list replies immediately. The watcher acknowledges
+      // on its own ordered stdout after every row emitted before this write.
+      archiveRevision++
+      if (watchProc.launched) {
+        drainingRemovalBatches.push(activeRemovalKeys)
+        drainingRemovalCount += activeRemovalKeys.length
+        if (watchProc.running)
+          watchProc.write("r")
+      } else {
+        for (i = 0; i < activeRemovalKeys.length; i++)
+          delete removedKeys[activeRemovalKeys[i]]
+      }
+      releaseNotificationActions(activeRemovalKeys.filter(function (key) {
+        return !quietRemovalKeys[key]
+      }))
+    }
+    for (j = 0; j < activeRemovalKeys.length; j++)
+      delete quietRemovalKeys[activeRemovalKeys[j]]
+    activeRemovalKeys = []
+    startRemoval()
+  }
+
+  function retireRemovalBatches(all) {
+    while (drainingRemovalBatches.length) {
+      const batch = drainingRemovalBatches.shift()
+      for (let i = 0; i < batch.length; i++)
+        delete removedKeys[batch[i]]
+      drainingRemovalCount -= batch.length
+      if (!all)
+        return
+    }
   }
 
   Process {
     id: removeProc
+    property bool launched: false
     // The resolved source (tombstone source tag) and limits, like every store process.
     environment: root.storeEnvironment
     stderr: StdioCollector {
       id: removeErrors
     }
     onExited: function (exitCode, exitStatus) {
-      if (exitCode !== 0 || exitStatus !== 0) {
-        // Release failed tombstones so a reload can restore entries for a retry.
-        for (var i = 0; i < root.activeRemovalKeys.length; i++)
-          delete root.removedKeys[root.activeRemovalKeys[i]]
-        root.removalError = root.storeUnavailable(exitCode) ? FoamyNative.UNAVAILABLE_TEXT : "Could not dismiss notifications. Try again."
-        console.warn("Notification dismissal failed:", removeErrors.text)
-        root.load()
-      } else
-        root.releaseNotificationActions(root.activeRemovalKeys.filter(function (key) {
-          return !root.quietRemovalKeys[key]
-        }))
-      for (var j = 0; j < root.activeRemovalKeys.length; j++)
-        delete root.quietRemovalKeys[root.activeRemovalKeys[j]]
-      root.activeRemovalKeys = []
-      root.startRemoval()
+      launched = false
+      root.finishRemoval(exitCode, exitStatus)
+    }
+    onRunningChanged: if (!running && launched) {
+      launched = false
+      root.finishRemoval(1, 0)
     }
   }
 
@@ -588,7 +675,7 @@ Item {
         return
       try {
         var value = JSON.parse(snoozeProbeOutput.text)
-        root.snoozeAvailable = value !== null && typeof value === "object"
+        root.snoozeAvailable = value !== null && typeof value === "object" && !Array.isArray(value)
       } catch (e) { /* No timed snooze (stock 4.5-rc2); its DND control remains available. */ }
     }
   }
@@ -699,32 +786,43 @@ Item {
       return
     }
     clearProc.cut = cut
+    clearProc.command = root.storeCommand(["clear", cut])
+    clearProc.launched = true
     clearProc.running = true
   }
   property string clearPendingCut: ""
+  function finishClear(code, status) {
+    if (code === 0 && status === 0) {
+      if (foamySource)
+        releaseBefore(clearProc.cut)
+    } else if (storeUnavailable(code)) {
+      removalError = FoamyNative.UNAVAILABLE_TEXT
+      clearPendingCut = ""
+      return
+    } else
+      removalError = "Could not clear notifications. Try again."
+    if (clearPendingCut) {
+      clearProc.cut = clearPendingCut
+      clearPendingCut = ""
+      clearProc.command = storeCommand(["clear", clearProc.cut])
+      clearProc.launched = true
+      clearProc.running = true
+      return
+    }
+    load()
+  }
   Process {
     id: clearProc
+    property bool launched: false
     property string cut: ""
-    // The cutoff captured at the click goes to the script and to Foamy alike.
-    command: root.storeCommand(["clear", cut])
     environment: root.storeEnvironment
     onExited: function (code, status) {
-      if (code === 0 && status === 0) {
-        if (root.foamySource)
-          root.releaseBefore(cut)
-      } else if (root.storeUnavailable(code)) {
-        root.removalError = FoamyNative.UNAVAILABLE_TEXT
-        root.clearPendingCut = ""
-        return
-      } else
-        root.removalError = "Could not clear notifications. Try again."
-      if (root.clearPendingCut) {
-        cut = root.clearPendingCut
-        root.clearPendingCut = ""
-        running = true
-        return
-      }
-      root.load()
+      launched = false
+      root.finishClear(code, status)
+    }
+    onRunningChanged: if (!running && launched) {
+      launched = false
+      root.finishClear(1, 0)
     }
   }
 
@@ -741,6 +839,10 @@ Item {
     if (entry && entry.ok === false) {
       root.loadError = String(entry.error || "Could not read notification history.")
       console.warn("Notification history:", root.loadError)
+      return
+    }
+    if (entry && entry.event === "removalsDrained") {
+      retireRemovalBatches(false)
       return
     }
     // The watcher sends one once its watches are up and the store is synced:
@@ -780,6 +882,12 @@ Item {
       if (JSON.stringify(entries[i]) === JSON.stringify(entry))
         return
       archiveRevision++
+      // Search rows are the store's matches, and only the store can say
+      // whether the changed row still matches: read the search again.
+      if (entriesQuery) {
+        reloadArchive.restart()
+        return
+      }
       var updated = entries.slice()
       updated[i] = entry
       entries = updated
@@ -788,7 +896,7 @@ Item {
     }
     archiveRevision++
 
-    if (searchQuery) {
+    if (searchQuery || entriesQuery) {
       reloadArchive.restart()
       return
     }
@@ -863,7 +971,8 @@ Item {
     id: watchProc
     // `launched` as for focusProc: a watcher that can't start is restarted too.
     property bool launched: false
-    command: root.storeCommand(["watch"])
+    command: root.storeCommand(["watch", "--ack-removals"])
+    stdinEnabled: true
     environment: root.storeEnvironment
     // Started once the source is resolved (Component.onCompleted).
     running: false
@@ -875,12 +984,14 @@ Item {
     onStarted: root.watchStartedAt = Date.now()
     onExited: function (exitCode, exitStatus) {
       launched = false
+      root.retireRemovalBatches(true)
       if (root.storeUnavailable(exitCode))
         return
       root.scheduleWatchRestart(Date.now())
     }
     onRunningChanged: if (!running && launched) {
       launched = false
+      root.retireRemovalBatches(true)
       root.scheduleWatchRestart(Date.now())
     }
   }
@@ -905,19 +1016,27 @@ Item {
 
   Process {
     id: listProc
+    property bool launched: false
     environment: root.storeEnvironment
     onExited: function (exitCode, exitStatus) {
+      launched = false
       if (root.storeUnavailable(exitCode))
         return
       if (exitCode !== 0 || exitStatus !== 0)
-        root.loadError = "Could not refresh notification history. Reopen the center to retry."
+        root.listFailed("Could not refresh notification history. Reopen the center to retry.")
+      if (root.loadPending)
+        reloadArchive.restart()
+    }
+    onRunningChanged: if (!running && launched) {
+      launched = false
+      root.listFailed("Could not refresh notification history. Reopen the center to retry.")
       if (root.loadPending)
         reloadArchive.restart()
     }
     stdout: StdioCollector {
       onStreamFinished: {
         // A watcher event newer than this read wins; reconcile again after the read drains.
-        if (root.listRevision !== root.archiveRevision) {
+        if (root.listRevision !== root.archiveRevision || root.listQuery !== root.searchQuery) {
           root.loadPending = true
           reloadArchive.restart()
           return
@@ -926,21 +1045,23 @@ Item {
         try {
           data = JSON.parse(text)
         } catch (e) {
-          root.loadError = "Invalid notification history response."
+          root.listFailed("Invalid notification history response.")
           return
         }
         if (!Array.isArray(data)) {
-          root.loadError = "Invalid notification history response."
+          root.listFailed("Invalid notification history response.")
           return
         }
         root.loadError = ""
         root.hasMore = data.length > root.listLimit
         data = root.visibleEntries(data.slice(0, root.listLimit))
-        if (!root.searchQuery)
+        if (!root.listQuery)
           root.unreadSource = data
         var wasLoaded = root.loaded
+        var sameQuery = root.entriesQuery === root.listQuery
         root.loaded = true
-        if (wasLoaded && !root.differsFrom(data))
+        root.entriesQuery = root.listQuery
+        if (wasLoaded && sameQuery && !root.differsFrom(data))
           return
         root.entries = data
         root.entriesReset()
@@ -948,29 +1069,75 @@ Item {
     }
   }
 
+  function finishReadSeen(code, status) {
+    if (seenProc.superseded)
+      return
+    var data
+    try {
+      data = JSON.parse(seenOutput.text)
+    } catch (e) {
+      data = null
+    }
+    if (code === 0 && status === 0 && data && data.ok === true && Number.isSafeInteger(data.seen) && data.seen >= 0) {
+      lastSeen = data.seen
+      if (!seenPending)
+        seenError = ""
+      return
+    }
+    // A read must leave a failed write visible until the user retries it.
+    if (!seenPending || !seenError)
+      seenError = "Could not read the last-seen time."
+    storeUnavailable(code)
+  }
+
   Process {
     id: seenProc
+    property bool superseded: false
+    property bool launched: false
     environment: root.storeEnvironment
-    stdout: StdioCollector {
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text)
-          if (data.ok === true)
-            root.lastSeen = Number(data.seen) || 0
-        } catch (e) {}
-      }
+    onExited: function (code, status) {
+      launched = false
+      root.finishReadSeen(code, status)
     }
+    onRunningChanged: if (!running && launched) {
+      launched = false
+      root.finishReadSeen(1, 0)
+    }
+    stdout: StdioCollector {
+      id: seenOutput
+    }
+  }
+
+  function finishMarkSeen(code, status) {
+    if (code === 0 && status === 0) {
+      // A read already in flight may still deliver the previous disk value.
+      seenProc.superseded = true
+      root.lastSeen = markProc.stamp
+      seenError = ""
+      if (seenPending === markProc.stamp)
+        seenPending = 0
+    } else {
+      seenError = "Could not mark notifications as read. Reopen the center to retry."
+      if (storeUnavailable(code))
+        return
+    }
+    // Try a newer request once. A failed final stamp waits for the next open.
+    if (seenPending > markProc.stamp)
+      startMarkSeen()
   }
 
   Process {
     id: markProc
+    property bool launched: false
+    property double stamp: 0
     environment: root.storeEnvironment
-    onExited: {
-      if (!root.seenPending)
-        return
-      command = root.storeCommand(["seen", root.seenPending])
-      root.seenPending = ""
-      running = true
+    onExited: function (code, status) {
+      launched = false
+      root.finishMarkSeen(code, status)
+    }
+    onRunningChanged: if (!running && launched) {
+      launched = false
+      root.finishMarkSeen(1, 0)
     }
   }
 
@@ -998,8 +1165,7 @@ Item {
         return typeof key !== "string" || !/^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$/.test(key)
       }))
         return "error: invalid keys"
-      root.removeMany(keys)
-      return "ok"
+      return root.removeMany(keys) ? "ok" : "busy"
     }
     // Foamy handled these (its journal is already durable): remove them durably
     // here too, without asking Foamy to release them again.
@@ -1009,8 +1175,7 @@ Item {
         return typeof key !== "string" || !/^[0-9]+-[0-9]+$/.test(key)
       }))
         return "error: invalid keys"
-      root.removeMany(keys, true)
-      return "ok"
+      return root.removeMany(keys, true) ? "ok" : "busy"
     }
     // Foamy started, migrated or changed its settings: re-read over IPC.
     function peerChanged(what: string): string {
@@ -1026,8 +1191,11 @@ Item {
     }
   }
 
+  readonly property bool testIpcEnabled: Quickshell.env("FOAMY_NOTIFICATION_CENTER_TEST_IPC") === "1"
+
   FoamyIpc {
     target: "foamy.notification-center.test"
+    enabled: root.testIpcEnabled
 
     function seed(count: int): string {
       Quickshell.execDetached(root.storeCommand(["seed", String(count > 0 ? count : 25)]))

@@ -1,6 +1,5 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -12,7 +11,6 @@ import "." as Plugin
 import "Model.js" as Model
 import "BrowserIdentity.js" as BrowserIdentity
 import "Preferences.js" as Preferences
-import "kit/FoamyPrefs.js" as Prefs
 import "components"
 import "kit"
 
@@ -66,22 +64,37 @@ Ui.Panel {
 
   // ----------------------------------------------------------------- settings
 
+  FoamyPrefsQueue {
+    id: prefs
+    bar: root.bar
+    moduleName: root.moduleName
+    fields: Preferences.centerFields
+    settings: root.settings
+    onSaved: {
+      root.peerSaveError = ""
+      root.peerLastFailed = null
+    }
+    onFailed: function (key, value) {
+      root.preferenceFailed("center", key, value)
+    }
+  }
+
   readonly property int panelWidth: setting("panelWidth", 420)
   readonly property int listHeight: setting("listHeight", 0)
   readonly property string badge: setting("badge", "Dot")
-  readonly property int keepDays: setting("keepDays", 30)
-  readonly property int maxItems: setting("maxItems", 1000)
+  readonly property int keepDays: prefs.value("keepDays")
+  readonly property int maxItems: prefs.value("maxItems")
   readonly property string clickAction: setting("clickAction", "Auto")
-  readonly property bool compact: setting("compact", false)
-  readonly property bool useBrowserFavicons: setting("useBrowserFavicons", true)
-  readonly property string browserGrouping: setting("browserGrouping", "browser")
+  readonly property bool compact: prefs.value("compact")
+  readonly property bool useBrowserFavicons: prefs.value("useBrowserFavicons")
+  readonly property string browserGrouping: prefs.value("browserGrouping")
   onBrowserGroupingChanged: {
     expandedGroups = ({})
     rebuild()
   }
   onUseBrowserFaviconsChanged: rebuild()
   readonly property bool showBody: setting("showBody", true)
-  readonly property bool showPreview: setting("showPreview", true)
+  readonly property bool showPreview: prefs.value("showPreview")
 
   // ------------------------------------------------------------- the service
   //
@@ -97,8 +110,9 @@ Ui.Panel {
   }
 
   property bool editingSettings: false
-  property string settingsError: ""
   property var popupSettings: ({})
+  property var popupPending: ({})
+  readonly property var effectivePopupSettings: Object.assign({}, popupSettings, popupPending)
   property bool popupSettingsAvailable: false
   property bool popupSettingsLoading: false
   readonly property bool popupPluginInstalled: {
@@ -106,17 +120,40 @@ Ui.Panel {
     // Use the host's manifest registry so a stale settings entry cannot imply installation.
     return registry && registry.installedPlugins ? !!registry.installedPlugins["foamy.notifications"] : popupSettingsAvailable
   }
-  property var pendingPreferences: ({})
-  property var preferenceActive: null
-  // Foamy Notifications owns its settings: read and saved over its IPC.
+  // Foamy Notifications owns its settings: read and saved over its IPC, guarded
+  // by a generation counter so stale peer replies cannot overwrite newer edits.
+  property int popupGeneration: 0
+  property var pendingPopupPreferences: ({})
+  property var activePopupSave: null
   property bool awaitingPeerSave: false
+  property string peerSaveError: ""
+  property var peerLastFailed: null
+  readonly property bool saving: prefs.saving || activePopupSave !== null
+  readonly property var preferenceActive: prefs.current || activePopupSave
+  readonly property string settingsError: prefs.error ? tr(prefs.error) : peerSaveError ? tr(peerSaveError) : ""
+  readonly property bool canRetrySettings: !saving && !prefs.busy && Object.keys(pendingPopupPreferences).length === 0 && (prefs.canRetry || peerLastFailed !== null)
+
+  function retrySettingsSave() {
+    if (prefs.canRetry) {
+      prefs.retry()
+      return
+    }
+    if (!peerLastFailed)
+      return
+    var retry = peerLastFailed
+    peerLastFailed = null
+    savePreference("popups", retry.key, retry.value)
+  }
 
   function openSettings() {
     if (header)
       header.closeMenu()
     endSearch()
     editingSettings = true
-    settingsError = ""
+    prefs.error = ""
+    prefs.lastFailed = null
+    peerSaveError = ""
+    peerLastFailed = null
     reloadPopupPreferences()
     if (settingsPane)
       settingsPane.resetScroll()
@@ -132,24 +169,7 @@ Ui.Panel {
         root.keyCatcher.forceActiveFocus()
     })
   }
-  function reloadPopupPreferences() {
-    if (!editingSettings || popupSettingsLoading || preferenceActive !== null || !store)
-      return
-    popupSettingsLoading = true
-    peer.call("foamy.notifications", "preferences", [], function (ok, output) {
-      try {
-        if (!ok)
-          throw Error("Foamy Notifications is not answering")
-        root.applyPopupPreferences(output)
-      } catch (error) {
-        root.popupSettingsAvailable = false
-        root.popupSettings = ({})
-      }
-      root.popupSettingsLoading = false
-      Qt.callLater(root.flushPreferences)
-    })
-  }
-  function applyPopupPreferences(raw) {
+  function parsePopupPreferences(raw) {
     var result = JSON.parse(raw)
     if (!result || !result.settings || typeof result.settings !== "object")
       throw Error("Invalid settings response")
@@ -161,114 +181,162 @@ Ui.Panel {
     })
     if (result.settings.browserGrouping === "none")
       values.groupDuplicates = false
+    return {
+      settings: values,
+      saving: !!result.saving,
+      saveError: String(result.saveError || "")
+    }
+  }
+  function applyPopupPreferences(raw) {
+    var parsed = parsePopupPreferences(raw)
     popupSettingsAvailable = true
-    popupSettings = values
-    return result
+    popupSettings = parsed.settings
+    return parsed
+  }
+  function reloadPopupPreferences() {
+    if (!editingSettings || popupSettingsLoading || activePopupSave !== null || Object.keys(pendingPopupPreferences).length > 0 || !store)
+      return
+    var gen = popupGeneration
+    popupSettingsLoading = true
+    peer.call("foamy.notifications", "preferences", [], function (ok, output) {
+      root.popupSettingsLoading = false
+      if (gen !== root.popupGeneration || root.activePopupSave !== null || Object.keys(root.pendingPopupPreferences).length > 0) {
+        Qt.callLater(root.flushPopupPreferences)
+        return
+      }
+      try {
+        if (!ok)
+          throw Error("Foamy Notifications is not answering")
+        root.applyPopupPreferences(output)
+      } catch (error) {
+        root.popupSettingsAvailable = false
+        root.popupSettings = ({})
+      }
+      Qt.callLater(root.flushPopupPreferences)
+    })
   }
   function savePreference(scope, key, value) {
-    if (!Preferences.valid(scope, key, value)) {
-      settingsError = tr("Invalid setting.")
+    if (scope === "center") {
+      peerSaveError = ""
+      peerLastFailed = null
+      prefs.save(key, value)
       return
     }
-    settingsError = ""
-    // Serialize edits; collapse queued edits to the same key.
-    pendingPreferences[scope + ":" + key] = {
-      scope: scope,
+    if (!Preferences.valid("popups", key, value)) {
+      peerSaveError = "Invalid setting."
+      preferenceFailed("popups", key, value)
+      return
+    }
+    prefs.error = ""
+    prefs.lastFailed = null
+    peerSaveError = ""
+    peerLastFailed = null
+    popupGeneration++
+    var overlay = Object.assign({}, popupPending)
+    overlay[key] = value
+    popupPending = overlay
+    var queued = Object.assign({}, pendingPopupPreferences)
+    queued[key] = {
+      scope: "popups",
       key: key,
       value: value
     }
-    flushPreferences()
+    pendingPopupPreferences = queued
+    flushPopupPreferences()
   }
-  function flushPreferences() {
-    if (preferenceActive !== null || popupSettingsLoading)
+  function flushPopupPreferences() {
+    if (activePopupSave !== null || popupSettingsLoading)
       return
-    var keys = Object.keys(pendingPreferences)
+    var keys = Object.keys(pendingPopupPreferences)
     if (!keys.length)
       return
-    var next = pendingPreferences[keys[0]]
-    delete pendingPreferences[keys[0]]
-    preferenceActive = next
-    if (next.scope === "popups") {
-      // Leading space: on FoamyPeerIpc's CLI path `qs ipc` would split a JSON
-      // array argument into a list (or read a negative number as an option).
-      peer.call("foamy.notifications", "setPreference", [next.key, " " + JSON.stringify(next.value)], function (ok, output) {
-        if (ok && String(output).trim() === "saving")
-          root.awaitingPeerSave = true
-        else
-          root.finishPreference(false)
-      })
-      return
+    var next = pendingPopupPreferences[keys[0]]
+    var rest = Object.assign({}, pendingPopupPreferences)
+    delete rest[keys[0]]
+    pendingPopupPreferences = rest
+    var gen = ++popupGeneration
+    activePopupSave = {
+      scope: "popups",
+      key: next.key,
+      value: next.value,
+      gen: gen
     }
-    var result = Prefs.save(root.bar, root.moduleName, Preferences.centerFields, root.settings, next.key, next.value)
-    if (!result.ok) {
-      finishPreference(false)
-      return
-    }
-    // Under coreutils timeout (its own process group), so a hung save is
-    // killed whole, wrapper and children, before the 5 s watchdog below and
-    // can't write a rolled-back value later.
-    if (result.command.length) {
-      preferencesSave.command = Prefs.bounded(result.command, 4000)
-      preferencesSave.running = true
-    } else
-      finishPreference(true)
+    // Leading space: on FoamyPeerIpc's CLI path `qs ipc` would split a JSON
+    // array argument into a list (or read a negative number as an option).
+    peer.call("foamy.notifications", "setPreference", [next.key, " " + JSON.stringify(next.value)], function (ok, output) {
+      if (!root.activePopupSave || root.activePopupSave.gen !== gen)
+        return
+      if (ok && String(output).trim() === "saving")
+        root.awaitingPeerSave = true
+      else
+        root.finishPopupPreference(gen, false, null)
+    })
   }
   // A failed save: the field shows the stored value again and accepts the same
   // number as a fresh attempt ("Try again" must be able to retry it).
-  signal preferenceFailed(string scope, string key)
-  function finishPreference(ok) {
-    if (!preferenceActive)
+  signal preferenceFailed(string scope, string key, var value)
+  function finishPopupPreference(gen, ok, nextSettings) {
+    if (!activePopupSave || activePopupSave.gen !== gen)
       return
-    if (!ok) {
-      settingsError = tr("Could not save settings. Try again.")
-      console.warn("Foamy Notification Center: settings save failed for", preferenceActive.scope, preferenceActive.key)
-      preferenceFailed(preferenceActive.scope, preferenceActive.key)
-    }
-    preferenceActive = null
+    var done = activePopupSave
+    popupGeneration++
+    activePopupSave = null
     awaitingPeerSave = false
+    if (nextSettings) {
+      popupSettingsAvailable = true
+      popupSettings = nextSettings
+    }
+    if (!Object.prototype.hasOwnProperty.call(pendingPopupPreferences, done.key)) {
+      let overlay = Object.assign({}, popupPending)
+      delete overlay[done.key]
+      popupPending = overlay
+    }
+    if (!ok) {
+      peerSaveError = "Could not save settings. Try again."
+      peerLastFailed = {
+        key: done.key,
+        value: done.value
+      }
+      console.warn("Foamy Notification Center: settings save failed for popups", done.key)
+      preferenceFailed("popups", done.key, done.value)
+    }
     Qt.callLater(function () {
-      root.flushPreferences()
+      root.flushPopupPreferences()
       root.reloadPopupPreferences()
     })
   }
   Connections {
     target: root.store
     function onPeerPreferencesChanged() {
-      if (!root.awaitingPeerSave) {
+      if (!root.awaitingPeerSave || !root.activePopupSave) {
         root.reloadPopupPreferences()
         return
       }
+      var gen = root.activePopupSave.gen
       peer.call("foamy.notifications", "preferences", [], function (ok, output) {
-        var result = null
-        try {
-          result = ok ? root.applyPopupPreferences(output) : null
-        } catch (e) {
-          result = null
-        }
-        if (result && result.saving)
+        if (!root.activePopupSave || root.activePopupSave.gen !== gen)
           return
-        root.finishPreference(!!result && !result.saveError)
+        var parsed = null
+        try {
+          parsed = ok ? root.parsePopupPreferences(output) : null
+        } catch (e) {
+          parsed = null
+        }
+        if (parsed && parsed.saving)
+          return
+        root.finishPopupPreference(gen, !!parsed && !parsed.saveError, parsed ? parsed.settings : null)
       })
     }
   }
   FoamyPeerIpc {
     id: peer
   }
-  Process {
-    id: preferencesSave
-    stdout: StdioCollector {}
-    onExited: function (code, status) {
-      root.finishPreference(code === 0 && status === 0)
-    }
-  }
   Timer {
     interval: 5000
-    running: root.preferenceActive !== null
+    running: root.activePopupSave !== null
     onTriggered: {
-      if (preferencesSave.running)
-        preferencesSave.signal(9)
-      else
-        root.finishPreference(false)
+      if (root.activePopupSave)
+        root.finishPopupPreference(root.activePopupSave.gen, false, null)
     }
   }
   FileView {
@@ -338,6 +406,7 @@ Ui.Panel {
 
   // -------------------------------------------------------------------- state
 
+  readonly property bool rowsCurrent: !!store && store.entriesQuery === store.searchQuery
   readonly property var entries: store ? store.entries : []
   property string filter: ""
   // What the rows are marked against. Opening the center makes everything in
@@ -373,6 +442,9 @@ Ui.Panel {
 
   function startSearch() {
     searching = true
+    // The field covers the ⋯ button: a cursor there would sit on a control
+    // that is hidden and takes no keys.
+    cursorOnSettings = false
     Qt.callLater(function () {
       if (root.opened && root.searching && search)
         search.forceActiveFocus()
@@ -440,12 +512,26 @@ Ui.Panel {
   property bool rowsDirty: true
   property var rows: []
   property var expandedGroups: ({})
+  FoamyCursor {
+    id: cursor
+  }
   property int cursorIndex: -1
   // The single cursor: list rows, or the header's ⋯ button (Settings is in its
-  // menu) above row 0.
+  // menu) above row 0. While searching, the search field covers that button
+  // and the cursor stays on the rows.
   property bool cursorOnSettings: false
   property bool cursorDismiss: false
   property bool keyboardNavigation: false
+  // Where a row or header last saw the pointer, in the window. Qt re-sends
+  // hover when rows move under a still pointer (a keys-driven scroll), and
+  // the row that arrives there reports the same place: that is no move, so
+  // the keys keep the cursor. Only a changed place takes it.
+  property point pointerScene: Qt.point(-1, -1)
+  function pointerHovered(at) {
+    if (at.x !== pointerScene.x || at.y !== pointerScene.y)
+      keyboardNavigation = false
+    pointerScene = at
+  }
 
   function rebuild(forOpening) {
     // The archive and unread count stay live; display groups are needed only while open.
@@ -455,7 +541,7 @@ Ui.Panel {
     }
     rowsDirty = false
     var focused = cursorIndex >= 0 && cursorIndex < rows.length ? rows[cursorIndex].id : ""
-    var next = Model.stackRows(entries, expandedGroups, filter, browserGrouping, BrowserIdentity)
+    var next = Model.stackRows(entries, expandedGroups, store ? store.entriesQuery : "", browserGrouping, BrowserIdentity)
     var index = next.findIndex(function (row) {
       return row.id === focused
     })
@@ -488,20 +574,24 @@ Ui.Panel {
   }
 
   function moveCursor(dx, dy) {
+    if (!rowsCurrent)
+      return
     keyboardNavigation = true
-    if (dy < 0 && cursorIndex <= 0) {
+    if (dy < 0 && cursorIndex <= 0 && !searching) {
       cursorOnSettings = true
       cursorIndex = -1
+      cursorDismiss = false
       return
     }
     if (cursorOnSettings) {
       if (dy > 0 && rows.length > 0) {
         cursorOnSettings = false
         cursorIndex = 0
+        cursorDismiss = false
       } else
         return
     } else if (rows.length === 0) {
-      cursorOnSettings = true
+      cursorOnSettings = !searching
       return
     } else if (dy) {
       cursorIndex = Math.max(0, Math.min(rows.length - 1, cursorIndex + dy))
@@ -527,7 +617,7 @@ Ui.Panel {
         openSettings()
       return
     }
-    if (cursorIndex < 0 || cursorIndex >= rows.length)
+    if (!rowsCurrent || cursorIndex < 0 || cursorIndex >= rows.length)
       return
     var row = rows[cursorIndex]
     if (removeOnly || cursorDismiss) {
@@ -541,8 +631,6 @@ Ui.Panel {
     } else
       activate(row.entry)
   }
-
-  onFilterChanged: rebuild()
 
   // --------------------------------------------------------------- activating
 
@@ -559,7 +647,7 @@ Ui.Panel {
       store.pressAction(row, index)
   }
   function pressCursorAction(index) {
-    if (cursorOnSettings || cursorIndex < 0 || cursorIndex >= rows.length || rows[cursorIndex].kind !== "message")
+    if (!rowsCurrent || cursorOnSettings || cursorIndex < 0 || cursorIndex >= rows.length || rows[cursorIndex].kind !== "message")
       return
     pressAction(rows[cursorIndex].entry, index)
   }
@@ -774,10 +862,12 @@ Ui.Panel {
         property alias search: search
         property alias header: header
         property alias settingsPane: settingsPane
-        readonly property real chromeHeight: header.height + (searchRow.visible ? searchRow.height + content.spacing : 0) + (errorLine.visible ? errorLine.implicitHeight + content.spacing : 0) + content.spacing + Style.space(10)
+        // keyCatcher.header and keyCatcher.search, not the bare ids: each id
+        // shadows the alias property of its name, and qmllint flags a bare use.
+        readonly property real chromeHeight: keyCatcher.header.height + (errorLine.visible ? errorLine.implicitHeight + content.spacing : 0) + content.spacing + Style.space(10)
         implicitHeight: root.editingSettings ? settingsPane.implicitHeight : content.implicitHeight + Style.space(10)
         // While the search field or a menu has the keys, or Settings is open, this stands aside.
-        blocked: search.inputActiveFocus || root.editingSettings || header.menuOpen
+        blocked: keyCatcher.search.inputActiveFocus || root.editingSettings || keyCatcher.header.menuOpen
         onCloseRequested: root.searching ? root.endSearch() : root.close()
         onMoveRequested: function (dx, dy) {
           root.moveCursor(dx, dy)
@@ -787,7 +877,9 @@ Ui.Panel {
         onTabRequested: function (direction) {
           root.switchPanel(direction)
         }
-        onTextKey: function (text) {
+        onTextKey: function (text, modifiers) {
+          if (!cursor.plain(modifiers))
+            return
           // "/" searches, "s" opens Settings and 1–9 press the cursor row's
           // buttons; no other key starts anything, so the panel never swallows
           // what you were typing underneath.
@@ -809,6 +901,8 @@ Ui.Panel {
           // The foamy hero band, title only: bell, "Notifications", total, then
           // search and clear all; silence, snooze and Settings (last) are in
           // the kit's ⋯ overflow menu (at most three buttons on the top right).
+          // Search opens the band's field over the title row and the buttons,
+          // so the list under the band stays where it is.
           FoamyHeroBand {
             id: header
             objectName: "notificationCenterHeader"
@@ -816,9 +910,54 @@ Ui.Panel {
             iconName: root.dnd ? "bell-off" : "bell"
             title: root.tr("Notifications")
             meta: root.entries.length ? FoamyI18n.tn("%1 notifications", root.entries.length) : ""
+            // The band places and sizes the field, and keeps it inert while closed.
+            field: SafeTextField {
+              id: search
+              objectName: "notificationSearch"
+              placeholderText: root.tr("Search")
+              translate: root.tr
+              onTextChanged: {
+                root.filter = text
+                if (root.store)
+                  root.store.searchQuery = text.trim().slice(0, 256)
+              }
+              // An empty search closes when the field loses the keys (a click
+              // elsewhere, Down or Enter). The field covers the search button,
+              // so a click elsewhere is how the pointer closes it. The edit's
+              // end, not the focus change: the field's own context menu takes
+              // the focus too, and its Paste needs the field open.
+              onEditingFinished: if (!inputActiveFocus && root.searching && text === "")
+                root.endSearch()
+              onKeyPressed: function (event) {
+                if (event.key === Qt.Key_Escape) {
+                  event.accepted = true
+                  root.endSearch()
+                } else if (event.key === Qt.Key_Down) {
+                  event.accepted = true
+                  if (!root.rowsCurrent)
+                    return
+                  keyCatcher.forceActiveFocus()
+                  root.cursorIndex = -1
+                  root.moveCursor(0, 1)
+                }
+              }
+              // Keep the query while handing keyboard navigation to its results.
+              onAccepted: {
+                if (!root.rowsCurrent)
+                  return
+                keyCatcher.forceActiveFocus()
+                root.cursorIndex = -1
+                root.moveCursor(0, 1)
+              }
+            }
+            fieldOrigin: searchAction
+            fieldOpen: root.searching
             // The ⋯ button is the cursor stop above row 0 (Settings is in its menu).
+            // The keys own the cursor only while keyboardNavigation is on, so a
+            // pointer click that opens the menu keeps the pointer's look.
             menuHasCursor: root.keyboardNavigation && root.cursorOnSettings
             settingsHasCursor: root.keyboardNavigation && root.cursorOnSettings
+            cursorByKeys: root.keyboardNavigation
             onSettingsClicked: root.openSettings()
             onSettingsHovered: function (hovered) {
               if (hovered)
@@ -830,11 +969,14 @@ Ui.Panel {
             }
             trailing: [
               FoamyAction {
+                id: searchAction
                 objectName: "notificationSearchButton"
                 iconName: "search"
                 tooltipText: root.tr("Search notifications  ( / )")
-                foreground: root.searching ? Commons.Color.accent : FoamyPalette.secondaryText
-                onClicked: root.searching ? root.endSearch() : root.startSearch()
+                foreground: FoamyPalette.secondaryText
+                onHoveredChanged: if (hovered)
+                  root.keyboardNavigation = false
+                onClicked: root.startSearch()
               },
               FoamyAction {
                 objectName: "clearAllNotifications"
@@ -843,6 +985,8 @@ Ui.Panel {
                 tooltipText: root.tr("Clear all notifications")
                 foreground: FoamyPalette.secondaryText
                 actionEnabled: root.entries.length > 0
+                onHoveredChanged: if (hovered)
+                  root.keyboardNavigation = false
                 onClicked: root.clearAll()
               }
             ]
@@ -889,62 +1033,15 @@ Ui.Panel {
             ]
           }
 
-          // ------------------------------------------------------ search
-          RowLayout {
-            id: searchRow
-            objectName: "notificationSearchRow"
-            visible: root.searching
-            x: FoamyStyle.padding
-            width: parent.width - FoamyStyle.padding * 2
-            spacing: FoamyStyle.gap
-            SafeTextField {
-              id: search
-              objectName: "notificationSearch"
-              Layout.fillWidth: true
-              implicitHeight: FoamyStyle.controlHeight
-              enabled: root.searching
-              placeholderText: root.tr("Search")
-              translate: root.tr
-              onTextChanged: {
-                root.filter = text
-                if (root.store)
-                  root.store.searchQuery = text.trim().slice(0, 256)
-              }
-              onKeyPressed: function (event) {
-                if (event.key === Qt.Key_Escape) {
-                  event.accepted = true
-                  root.endSearch()
-                } else if (event.key === Qt.Key_Down) {
-                  event.accepted = true
-                  keyCatcher.forceActiveFocus()
-                  root.cursorIndex = -1
-                  root.moveCursor(0, 1)
-                }
-              }
-              // Keep the query while handing keyboard navigation to its results.
-              onAccepted: {
-                keyCatcher.forceActiveFocus()
-                root.cursorIndex = -1
-                root.moveCursor(0, 1)
-              }
-            }
-            FoamyAction {
-              iconName: "x"
-              tooltipText: root.tr("Close search  ( Esc )")
-              foreground: FoamyPalette.secondaryText
-              onClicked: root.endSearch()
-            }
-          }
-
           Text {
             id: errorLine
             objectName: "notificationError"
             x: FoamyStyle.padding
             width: parent.width - FoamyStyle.padding * 2
             textFormat: Text.PlainText
-            text: search.pasteError || (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (root.store.focusError || root.store.loadError || root.store.removalError)) : "")
+            text: keyCatcher.search.pasteError ? root.tr(keyCatcher.search.pasteError) : (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (root.store.focusError || root.store.loadError || root.store.removalError || root.store.seenError)) : "")
             visible: text !== ""
-            color: Commons.Color.urgent
+            color: FoamyPalette.onSurface(FoamyPalette.error)
             font.family: root.fontFamily
             font.pixelSize: FoamyStyle.font.bodySmall
             wrapMode: Text.WordWrap
@@ -956,7 +1053,7 @@ Ui.Panel {
             id: listLoader
             width: parent.width
             active: true
-            visible: (root.rows.length > 0 || (item && item.contentHeight > 0))
+            visible: root.rowsCurrent && (root.rows.length > 0 || (root.list && root.list.contentHeight > 0))
             // Keep the lightweight list; detach its model to release delegates after fade-out.
             sourceComponent: Component {
               NotificationList {
@@ -1004,7 +1101,32 @@ Ui.Panel {
                     // Freeze departing content until Qt finishes its removal transition.
                     modelData = modelData
                     retired = true
+                    entranceMotion.stop()
                     exitMotion.start()
+                  }
+                  // Called by the list's add transition: a 180 ms fade with a lift.
+                  function enter(distance) {
+                    entranceLift.from = distance
+                    entranceMotion.restart()
+                  }
+                  ParallelAnimation {
+                    id: entranceMotion
+                    NumberAnimation {
+                      target: delegateRoot
+                      property: "opacity"
+                      from: 0
+                      to: 1
+                      duration: FoamyMotion.duration(180)
+                      easing.type: Easing.OutCubic
+                    }
+                    NumberAnimation {
+                      id: entranceLift
+                      target: delegateRoot
+                      property: "entranceOffset"
+                      to: 0
+                      duration: FoamyMotion.duration(180)
+                      easing.type: Easing.OutCubic
+                    }
                   }
                   SequentialAnimation {
                     id: exitMotion
@@ -1048,6 +1170,9 @@ Ui.Panel {
                       hasCursor: root.keyboardNavigation && root.cursorIndex === delegateRoot.index
                       dismissHasCursor: hasCursor && root.cursorDismiss
                       onPointerUsed: root.keyboardNavigation = false
+                      onPointerHovered: function (scenePosition) {
+                        root.pointerHovered(scenePosition)
+                      }
                       onToggleRequested: root.toggleGroup(group.key)
                       onRemoveRequested: root.removeGroup(group)
                     }
@@ -1071,6 +1196,9 @@ Ui.Panel {
                       hasCursor: root.keyboardNavigation && root.cursorIndex === delegateRoot.index
                       dismissHasCursor: hasCursor && root.cursorDismiss
                       onPointerUsed: root.keyboardNavigation = false
+                      onPointerHovered: function (scenePosition) {
+                        root.pointerHovered(scenePosition)
+                      }
                       actions: root.store && root.store.liveActions[entry.key] ? root.store.liveActions[entry.key] : []
                       actionsEnabled: !!root.store && !root.store.pressingAction
                       onClicked: root.activate(entry)
@@ -1091,11 +1219,13 @@ Ui.Panel {
             textFormat: Text.PlainText
             x: FoamyStyle.padding
             width: parent.width - FoamyStyle.padding * 2
-            visible: root.rows.length === 0 && (!listLoader.item || listLoader.item.contentHeight <= 0)
+            // A read error above says the list is not known, so this line
+            // must not also call it empty.
+            visible: (!root.rowsCurrent || (root.rows.length === 0 && (!root.list || root.list.contentHeight <= 0))) && !(root.store && root.store.loadError)
             horizontalAlignment: Text.AlignHCenter
             topPadding: Style.space(22)
             bottomPadding: Style.space(22)
-            text: !root.loaded ? root.tr("Reading the archive…") : root.filter !== "" ? root.tr("Nothing matches “%1”", root.filter) : root.tr("Nothing has come in yet")
+            text: !root.loaded || !root.rowsCurrent ? root.tr("Reading the archive…") : root.filter !== "" ? root.tr("Nothing matches “%1”", root.filter) : root.tr("Nothing has come in yet")
             wrapMode: Text.WordWrap
             font.family: root.fontFamily
             font.pixelSize: FoamyStyle.font.bodySmall
@@ -1110,27 +1240,28 @@ Ui.Panel {
           width: parent.width
           height: Math.min(implicitHeight, Math.max(Style.space(100), popup.usableCardHeight - popup.verticalContentInset))
           maxHeight: Math.max(Style.space(100), popup.usableCardHeight - popup.verticalContentInset)
-          saving: root.preferenceActive !== null
+          saving: root.saving
           error: root.settingsError
-          retryable: false
+          retryable: root.canRetrySettings
+          onRetry: root.retrySettingsSave()
           onBack: root.closeSettings()
           SettingsPane {
             id: settingsFields
             width: parent.width
-            settings: root.settings
-            popupSettings: root.popupSettings
+            settings: prefs.effectiveSettings
+            popupSettings: root.effectivePopupSettings
+            centerQueue: prefs
             popupInstalled: root.popupPluginInstalled
             popupAvailable: root.popupPluginInstalled && root.popupSettingsAvailable
             loading: root.popupSettingsLoading
-            saving: root.preferenceActive !== null
             page: settingsPane
             onSave: function (scope, key, value) {
               root.savePreference(scope, key, value)
             }
             Connections {
               target: root
-              function onPreferenceFailed(scope, key) {
-                settingsFields.saveFailed(scope, key)
+              function onPreferenceFailed(scope, key, value) {
+                settingsFields.saveFailed(scope, key, value)
               }
             }
           }

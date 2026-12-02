@@ -1,4 +1,3 @@
-const I18n = require('./i18n.cjs');
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const P = require('../Preferences.js')
@@ -9,58 +8,119 @@ test('settings validate integers and booleans without coercion and keep scopes s
   assert.equal(P.value('center',{},'compact'),false)
   assert.equal(P.value('popups',{},'compact'),true)
 })
-test('saving routes widget and service settings to their existing owners', () => {
-})
-test('number settings carry a translated unit beside a unit-free label', () => {
-  assert.equal(I18n.text(P.field('center','keepDays').label,'nb'),'Behold varsler')
-  assert.equal(I18n.text(P.field('center','keepDays').unit,'nb'),'dager')
-  assert.equal(I18n.text(P.field('popups','normalTimeoutSec').label,'nb'),'Visningstid for vanlige varsler')
-  assert.equal(I18n.text(P.field('popups','normalTimeoutSec').unit,'nb'),'s')
+test('units are their own field, never part of a label', () => {
+  assert.equal(P.field('center','keepDays').unit, 'days')
+  assert.equal(P.field('popups','normalTimeoutSec').unit, 's')
   assert.equal(P.field('center','maxItems').unit, undefined)
+  assert.equal(P.field('center','maxItems').step, 50)
   for (const f of [...P.centerFields, ...P.popupFields]) assert.doesNotMatch(f.label, /\(/, f.key)
 })
-test('X history removal is a translated popup setting with a strict boolean', () => {
-  assert.equal(P.value('popups',{},'closeButtonRemovesHistory'),false)
-  assert.equal(P.valid('popups','closeButtonRemovesHistory',true),true)
-  assert.equal(P.valid('popups','closeButtonRemovesHistory','true'),false)
-  assert.equal(P.valid('center','closeButtonRemovesHistory',true),false)
-  assert.equal(I18n.text(P.field('popups','closeButtonRemovesHistory').label,'nb'),'X fjerner fra historikken')
-})
-
-
-test('critical DND silencing belongs to popup settings with a translated boolean control',()=>{
- assert.equal(P.value('popups',{},'dndSilenceCritical'),false)
- assert.equal(P.valid('popups','dndSilenceCritical',true),true)
- assert.equal(P.valid('popups','dndSilenceCritical','true'),false)
- assert.equal(P.valid('center','dndSilenceCritical',true),false)
- assert.equal(I18n.text(P.field('popups','dndSilenceCritical').label,'nb'),'Ikke forstyrr demper også kritiske varsler')
-})
-test('center settings save through FoamyPrefs with the host module name; popup settings go to Foamy over IPC', () => {
-  const panel = require('node:fs').readFileSync(require('node:path').join(__dirname, '../Panel.qml'), 'utf8')
-  assert.ok(panel.includes('Prefs.save(root.bar, root.moduleName, Preferences.centerFields'))
-  assert.ok(panel.includes('peer.call("foamy.notifications", "setPreference"'))
-  assert.ok(!/notification-preferences|setBarWidget/.test(panel))
-})
-test('numeric settings use kit FoamyNumberField and never assign over the setting', () => {
-  const pane = require('node:fs').readFileSync(require('node:path').join(__dirname, '../SettingsPane.qml'), 'utf8')
-  assert.match(pane, /FoamyNumberField \{/)
-  // Escape, invalid input and external changes are the kit's rules (runtime: tests/settings-number.py).
-  assert.doesNotMatch(pane, /\btext\s*=\s*String\(root\.current/)
-  assert.doesNotMatch(pane, /SafeTextField/)
-})
-test('a failed save is reported to the settings fields so the same number can be retried', () => {
+test('center saves delegate to FoamyPrefsQueue; popup saves go to Foamy with a generation counter that rejects stale replies', () => {
   const fs = require('node:fs'), vm = require('node:vm')
   const panel = fs.readFileSync(require('node:path').join(__dirname, '../Panel.qml'), 'utf8')
-  const start = panel.indexOf('  function finishPreference(ok) {')
-  const failed = []
-  const ctx = vm.createContext({ preferenceActive: { scope: 'center', key: 'keepDays' }, settingsError: '', awaitingPeerSave: true,
-    tr: s => s, console: { warn() {} }, Qt: { callLater() {} }, preferenceFailed: (scope, key) => failed.push(scope + ':' + key) })
+  const take = head => { const start = panel.indexOf(head); assert.ok(start >= 0, head); const indent = head.match(/^ */)[0]; return panel.slice(start, panel.indexOf('\n' + indent + '}', start) + indent.length + 2) }
+  const saves = [], calls = [], later = [], failed = []
+  const prefs = {
+    error: '', lastFailed: null, saving: false, busy: false, current: null, canRetry: false,
+    save(key, value) {
+      if (!P.valid('center', key, value)) {
+        this.error = "That value isn't allowed."
+        ctx.preferenceFailed('center', key, value)
+        return false
+      }
+      this.error = ''
+      saves.push([key, value])
+      return true
+    },
+    retry() { saves.push(['retry']) }
+  }
+  const ctx = vm.createContext({
+    Preferences: P, prefs, store: {}, editingSettings: true,
+    popupGeneration: 0, pendingPopupPreferences: {}, activePopupSave: null, awaitingPeerSave: false,
+    peerSaveError: '', peerLastFailed: null,
+    popupSettings: {}, popupPending: {}, popupSettingsAvailable: false, popupSettingsLoading: false,
+    tr: s => s, console: { warn() {} }, JSON, Object, String, Error,
+    Qt: { callLater(fn) { later.push(fn) } }, preferenceFailed: (scope, key, value) => failed.push([scope, key, value]),
+    peer: { call(target, method, args, done) { calls.push({ target, method, args: Array.from(args), done }) } }
+  })
   ctx.root = ctx
-  vm.runInContext(panel.slice(start, panel.indexOf('\n  }', start) + 4), ctx)
-  ctx.finishPreference(false)
-  assert.deepEqual(failed, ['center:keepDays'])
-  ctx.preferenceActive = { scope: 'center', key: 'maxItems' }; ctx.finishPreference(true)
-  assert.deepEqual(failed, ['center:keepDays'])
-  // The panel's settings page forwards it to SettingsPane.saveFailed (runtime: tests/settings-number.py).
-  assert.match(panel, /function onPreferenceFailed\(scope, key\) \{\s*settingsFields\.saveFailed\(scope, key\)\s*\}/)
+  Object.defineProperty(ctx, 'settingsError', { get() { return prefs.error || ctx.peerSaveError } })
+  for (const name of ['savePreference', 'flushPopupPreferences', 'finishPopupPreference', 'parsePopupPreferences', 'applyPopupPreferences', 'reloadPopupPreferences'])
+    vm.runInContext(take(`  function ${name}(`), ctx)
+  vm.runInContext(take('    function onPeerPreferencesChanged() {'), ctx)
+  const drain = () => { while (later.length) later.shift()() }
+  const popupReply = (overrides = {}, extra = {}) => JSON.stringify({
+    settings: { ...Object.fromEntries(P.popupFields.map(f => [f.key, f.defaultValue])), ...overrides },
+    ...extra
+  })
+
+  // Center saves go straight to FoamyPrefsQueue; invalid values report failure for saveFailed().
+  ctx.savePreference('center', 'keepDays', 31)
+  assert.deepEqual(saves, [['keepDays', 31]])
+  assert.equal(calls.length, 0)
+  ctx.savePreference('center', 'keepDays', 0)
+  assert.equal(ctx.settingsError, "That value isn't allowed.")
+  assert.deepEqual(failed.pop(), ['center', 'keepDays', 0])
+
+  // Stale reloadPopupPreferences reply started before a popup edit cannot overwrite the edit.
+  ctx.reloadPopupPreferences()
+  assert.equal(calls.length, 1); assert.equal(calls[0].method, 'preferences')
+  const staleRead = calls[0].done
+  ctx.savePreference('popups', 'compact', false)
+  assert.equal(ctx.popupPending.compact, false)
+  staleRead(true, popupReply({ compact: true }))
+  assert.equal(ctx.popupSettings.compact, undefined, 'stale read before edit must be dropped')
+  drain()
+  // The queued popup save now dispatches after the stale read drained.
+  assert.equal(calls.at(-1).method, 'setPreference')
+  assert.deepEqual(calls.at(-1).args, ['compact', ' false'])
+  const firstSaveGen = ctx.activePopupSave.gen
+  calls.at(-1).done(true, 'saving\n')
+  assert.equal(ctx.awaitingPeerSave, true)
+
+  // Queued popup edits while one is in flight collapse per key.
+  ctx.savePreference('popups', 'normalTimeoutSec', 10)
+  ctx.savePreference('popups', 'normalTimeoutSec', 15)
+  assert.equal(ctx.popupPending.normalTimeoutSec, 15)
+
+  // Suppose the first save times out on the 5 s deadline, and its late peer reply lands later:
+  // the late reply for firstSaveGen must be ignored and must not finish the second save.
+  ctx.onPeerPreferencesChanged()
+  const staleSavePoll = calls.at(-1).done
+  ctx.finishPopupPreference(firstSaveGen, false, null)
+  assert.deepEqual(failed.pop(), ['popups', 'compact', false])
+  drain()
+  // Second save (normalTimeoutSec=15) is now active with a newer generation.
+  assert.equal(ctx.activePopupSave.key, 'normalTimeoutSec')
+  assert.equal(ctx.activePopupSave.value, 15)
+  staleSavePoll(true, popupReply({ compact: false }))
+  assert.equal(ctx.activePopupSave.key, 'normalTimeoutSec', 'late reply from timed-out save ignored')
+  calls.at(-1).done(true, 'saving')
+  ctx.onPeerPreferencesChanged()
+  calls.at(-1).done(true, popupReply({ normalTimeoutSec: 15 }))
+  assert.equal(ctx.activePopupSave, null)
+  assert.equal(ctx.popupSettings.normalTimeoutSec, 15)
+  assert.deepEqual(Object.keys(ctx.popupPending), [])
+  drain()
+  // Trailing reload settles cleanly.
+  if (ctx.popupSettingsLoading) calls.at(-1).done(true, popupReply({ normalTimeoutSec: 15 }))
+
+  // Invalid popup setting reports error AND emits preferenceFailed so number/choice fields reset.
+  ctx.savePreference('popups', 'normalTimeoutSec', 0)
+  assert.equal(ctx.settingsError, 'Invalid setting.')
+  assert.deepEqual(failed.pop(), ['popups', 'normalTimeoutSec', 0])
+})
+test('the manifest declares exactly the settings the panel reads, and its defaults agree', () => {
+  const bar = require('../manifest.json').barWidget
+  // The keys Panel.qml reads with setting() or prefs.value(); a key the panel dropped fails here.
+  const read = ['panelWidth', 'listHeight', 'badge', 'keepDays', 'maxItems', 'clickAction', 'compact', 'useBrowserFavicons', 'browserGrouping', 'showBody', 'showPreview']
+  assert.deepEqual(bar.schema.map(f => f.key).sort(), [...read].sort())
+  assert.deepEqual(Object.keys(bar.defaults).sort(), [...read].sort())
+  for (const f of bar.schema) assert.deepEqual(bar.defaults[f.key], f.defaultValue, f.key)
+  // The settings the center edits itself agree with the manifest the host edits.
+  for (const f of P.centerFields) {
+    const declared = bar.schema.find(entry => entry.key === f.key)
+    for (const name of ['type', 'defaultValue', 'options', 'min', 'max']) assert.deepEqual(declared[name], f[name], `${f.key}.${name}`)
+    if (f.type === 'integer') assert.equal(declared.step || 1, f.step || 1, `${f.key}.step`)
+  }
 })

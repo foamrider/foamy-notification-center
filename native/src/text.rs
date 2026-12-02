@@ -220,6 +220,34 @@ pub fn strip_file_url(text: &str) -> &str {
     text.strip_prefix("file://").unwrap_or(text)
 }
 
+/// The file a sender image (`appIcon`, `image`) names: a `file://` URL's path
+/// percent-decoded, as foamy-notifications writes it (`as_uri`: a space is
+/// `%20`, other letters their UTF-8 bytes) and reads it (`local_image`); a
+/// plain path as it is. A `%` without two hex digits stays; invalid UTF-8 is
+/// replaced.
+pub fn sender_path(text: &str) -> String {
+    let Some(path) = text.strip_prefix("file://") else {
+        return text.to_string();
+    };
+    let bytes = path.as_bytes();
+    let hex = |at: usize| bytes.get(at).and_then(|&b| (b as char).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (byte, ..) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `^[[:alnum:]_.-]+$` (C locale): a theme icon name.
 pub fn theme_name(text: &str) -> bool {
     !text.is_empty()
@@ -265,6 +293,12 @@ pub fn preview_path(text: &str) -> bool {
 fn grep_preview(text: &str) -> String {
     for line in text.split('\n') {
         let b = line.as_bytes();
+        // Every start inside one run of non-separators shares the run's end,
+        // so each run is scanned once and a long action costs linear time
+        // under the store lock. The run's last extension end also has its
+        // latest dot, so a start matches exactly when that dot lies after
+        // its slash.
+        let mut cached: Option<(usize, Option<(usize, usize)>)> = None;
         for start in 0..b.len() {
             let slash = if b[start] == b'/' {
                 start
@@ -276,14 +310,24 @@ fn grep_preview(text: &str) -> String {
             } else {
                 continue;
             };
-            let mut run = slash + 1;
-            while run < b.len() && !matches!(b[run], b'"' | b'\'' | b' ') {
-                run += 1;
-            }
-            // Longest: the last end within the run that closes on an extension.
-            if let Some(end) = (slash + 2..=run)
-                .rev()
-                .find(|&end| ends_with_extension(&b[slash + 1..end]).is_some())
+            let last = match cached {
+                Some((run, last)) if start < run => last,
+                _ => {
+                    let mut run = slash + 1;
+                    while run < b.len() && !matches!(b[run], b'"' | b'\'' | b' ') {
+                        run += 1;
+                    }
+                    // Longest: the last end within the run that closes on an
+                    // extension, with the index of its dot.
+                    let last = (start + 1..=run).rev().find_map(|end| {
+                        ends_with_extension(&b[start..end]).map(|n| (end, end - n))
+                    });
+                    cached = Some((run, last));
+                    last
+                }
+            };
+            if let Some((end, dot)) = last
+                && dot > slash
             {
                 return line[start..end].to_string();
             }
@@ -455,6 +499,21 @@ mod tests {
         assert_eq!(preview_source("a FILE:///x.GIF"), "FILE:///x.GIF");
         assert_eq!(preview_source("a\nb /c.JPG"), "/c.JPG");
         assert_eq!(preview_source("no image"), "");
+        // Leftmost start, longest end; the extension's dot must follow the slash.
+        for (action, found) in [
+            ("////a.png", "////a.png"),
+            ("x.png/y", ""),
+            ("a.png/.gif", "/.gif"),
+            ("file:///.png", "file:///.png"),
+            ("file://.png", "//.png"),
+            ("/a.png/b.jpeg/c", "/a.png/b.jpeg"),
+            ("/a.PNG.gif.x", "/a.PNG.gif"),
+            ("/x '/b.gif", "/b.gif"),
+            ("/a.png'/b.gif", "/a.png"),
+            ("x.png file:///y/a.webp\"z", "file:///y/a.webp"),
+        ] {
+            assert_eq!(preview_source(action), found, "{action}");
+        }
         assert_eq!(
             screenshot_action(r#"["omasnap","file:///s.png"]"#, "/s.png"),
             "edit-screenshot"
@@ -463,10 +522,48 @@ mod tests {
             screenshot_action(r#"["omasnap","/s.png","x"]"#, "/s.png"),
             ""
         );
-        assert_eq!(
+        // Two vectors are not the one standard vector: no editor intent (Model.fileCommand).
+        assert_ne!(
             screenshot_action(r#"["omasnap","/s.png"] ["omasnap","/s.png"]"#, "/s.png"),
-            "edit-screenshot\nedit-screenshot"
+            "edit-screenshot"
         );
         assert_eq!(screenshot_action("bad", "/s.png"), "");
+        // backfill prints an old row's execArgv array with jq_raw and reads it here.
+        let printed =
+            json::jq_raw(&json::parse(br#"["omasnap","/s.png"]"#, json::Dialect::Jq).unwrap());
+        assert_eq!(preview_source(&printed), "/s.png");
+        assert_eq!(screenshot_action(&printed, "/s.png"), "edit-screenshot");
+    }
+
+    #[test]
+    fn sender_paths_decode_only_file_urls() {
+        for (text, path) in [
+            ("file:///a%20b/%C3%bc.png", "/a b/ü.png"),
+            ("/a%20b.png", "/a%20b.png"),
+            ("file:///100%.png", "/100%.png"),
+            ("file:///a%zz%4", "/a%zz%4"),
+            ("file:///a%C3.png", "/a\u{fffd}.png"),
+            ("slack", "slack"),
+        ] {
+            assert_eq!(sender_path(text), path, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_source_sized_run_of_slashes_is_scanned_in_linear_time() {
+        // Ingest and backfill scan under the store lock, which list, remove
+        // and clear wait for, so the scan must stay linear in the action.
+        let n = crate::ingest::MAX_SOURCE_BYTES;
+        let start = std::time::Instant::now();
+        assert_eq!(preview_source(&"/".repeat(n)), "");
+        let action = format!("{}.png", "/".repeat(n - 4));
+        assert_eq!(preview_source(&action), action);
+        let action = format!("x.png{}", "/".repeat(n - 5));
+        assert_eq!(preview_source(&action), "");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
     }
 }

@@ -72,6 +72,7 @@ struct Events {
     wake: Option<io::PipeReader>,
     buffer: Vec<u8>,
     eof: bool,
+    ack_removals: bool,
 }
 
 enum Next {
@@ -97,10 +98,14 @@ impl Events {
                 tv_sec: s.max(0) as _,
                 tv_nsec: 0,
             });
-            let woken = {
+            let (woken, readable, ack_ready) = {
+                let stdin = io::stdin();
                 let mut fds = vec![PollFd::from_borrowed_fd(self.pipe.as_fd(), PollFlags::IN)];
                 if let Some(wake) = &self.wake {
                     fds.push(PollFd::from_borrowed_fd(wake.as_fd(), PollFlags::IN));
+                }
+                if self.ack_removals {
+                    fds.push(PollFd::new(&stdin, PollFlags::IN));
                 }
                 match poll(&mut fds, timeout.as_ref()) {
                     Ok(0) => return Next::Timeout,
@@ -109,16 +114,37 @@ impl Events {
                     Err(_) => return Next::End,
                 }
                 let ready = |fd: &PollFd| !fd.revents().is_empty();
-                (fds.get(1).is_some_and(ready), ready(&fds[0]))
+                (
+                    self.wake.is_some() && ready(&fds[1]),
+                    ready(&fds[0]),
+                    self.ack_removals && fds.last().is_some_and(ready),
+                )
             };
-            if woken.0 {
+            if woken {
                 if let Some(wake) = &mut self.wake {
                     let mut drain = [0u8; 64];
                     let _ = rustix::io::read(&*wake, &mut drain);
                 }
                 return Next::Wake;
             }
-            if !woken.1 {
+            if ack_ready {
+                // Rows are flushed under the archive lock. A request sent after
+                // remove succeeds therefore follows every older row on stdout.
+                let mut requests = [0u8; 256];
+                match rustix::io::read(io::stdin(), &mut requests) {
+                    Ok(0) => self.ack_removals = false,
+                    Ok(n) => {
+                        for byte in &requests[..n] {
+                            if *byte == b'r' {
+                                print_line(r#"{"event":"removalsDrained"}"#);
+                            }
+                        }
+                    }
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => return Next::End,
+                }
+            }
+            if !readable {
                 continue;
             }
             let mut chunk = [0u8; 8192];
@@ -162,7 +188,7 @@ fn source_json(file: &str, dir: &str) -> bool {
     file.len() >= prefix.len() + 5 && file.starts_with(&prefix) && file.ends_with(".json")
 }
 
-pub fn run(store: &mut Store) -> ! {
+pub fn run(store: &mut Store, ack_removals: bool) -> ! {
     if let Err(message) = store.ensure() {
         fail(&message);
     }
@@ -250,6 +276,7 @@ pub fn run(store: &mut Store) -> ! {
         pipe: reader,
         buffer: Vec::new(),
         eof: false,
+        ack_removals,
     };
     // Establish watches before startup reconciliation so arrivals cannot fall into a gap.
     loop {

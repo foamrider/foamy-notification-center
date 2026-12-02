@@ -72,11 +72,17 @@ test('failures print {"ok":false,"error":…} and exit 1; unknown commands exit 
     assert.equal(r.stdout, '')
     assert.match(r.stderr, /the store behind the Omarchy notification center/)
   }
-  // The store cannot be created: still JSON.
+  // The store cannot be created: still JSON, and one fixed text, which the
+  // panel shows through its catalog (the watcher's error line). The path goes
+  // to standard error.
   fs.writeFileSync(path.join(f.dir, 'blocker'), '')
-  const blocked = f.exec(['list'], {NC_STORE: path.join(f.dir, 'blocker', 'store')})
-  assert.equal(blocked.status, 1)
-  assert.equal(blocked.stdout, JSON.stringify({ok: false, error: `cannot create ${path.join(f.dir, 'blocker', 'store')}`}) + '\n')
+  const store = path.join(f.dir, 'blocker', 'store')
+  for (const command of ['list', 'watch']) {
+    const blocked = f.exec([command], {NC_STORE: store})
+    assert.equal(blocked.status, 1, command)
+    assert.equal(blocked.stdout, JSON.stringify({ok: false, error: 'cannot create notification store'}) + '\n', command)
+    assert.ok(blocked.stderr.includes(store), `${command}: ${blocked.stderr}`)
+  }
 })
 
 test('an ingested row has a fixed key order, keeps number literals and hashes its source text', t => {
@@ -99,6 +105,77 @@ test('an ingested row has a fixed key order, keeps number literals and hashes it
   assert.equal(fs.statSync(f.file('archive.jsonl'), {bigint: true}).mtimeNs, before)
 })
 
+test('a source timestamp that is not a positive millisecond number is archived as the key\'s stamp', t => {
+  const f = fixture(t)
+  const stamp = Date.now() - 1000
+  // Microseconds, nanoseconds and 1e14 itself are past the bound stock rows have (below 1e11 s).
+  const values = ['"1730000000000"', '"x"', '[1]', '{"ms":1}', 'true', 'null', '0', '-5', `${stamp}000`, `${stamp}000000`, '1e14']
+  values.forEach((value, i) =>
+    fs.writeFileSync(path.join(f.source, `${stamp}-${i + 1}.json`), `{"timestamp":${value},"app":"A","summary":"S${i + 1}"}`))
+  f.out('sync')
+  const archived = f.read('archive.jsonl').trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(archived.length, values.length)
+  for (const row of archived) assert.equal(row.timestamp, stamp, `${row.key}: ${JSON.stringify(row.timestamp)}`)
+  // The list, the unread count and Clear all read every row as that number.
+  assert.equal(JSON.parse(f.out('list')).length, values.length)
+  f.out('seen', String(stamp - 1))
+  assert.equal(f.out('unread'), `{"ok":true,"unread":${values.length}}\n`)
+  f.out('clear')
+  assert.equal(f.out('list'), '[]\n')
+  assert.equal(f.read('archive.jsonl'), '')
+})
+
+test('an archived timestamp that readers cannot order is repaired to the key\'s stamp', t => {
+  const f = fixture(t)
+  const stamp = Date.now() - 1000
+  // What an older helper archived from a daemon other than Foamy. The source
+  // files stay unchanged, so sync does not ingest them again.
+  const values = ['"1730000000000"', '[1]', '{"ms":1}', 'true', `${stamp}000`]
+  values.forEach((_, i) =>
+    fs.writeFileSync(path.join(f.source, `${stamp}-${i + 1}.json`), `{"timestamp":${stamp},"app":"A","summary":"S${i + 1}"}`))
+  const kept = `${stamp}-9`
+  fs.writeFileSync(path.join(f.source, `${kept}.json`), `{"timestamp":${stamp - 5},"app":"A","summary":"kept"}`)
+  f.out('sync')
+  const lines = f.read('archive.jsonl').trim().split('\n')
+  assert.equal(lines.length, values.length + 1)
+  const old = lines.map(line => {
+    const key = JSON.parse(line).key
+    return key === kept ? line : line.replace(`"timestamp":${stamp}}`, `"timestamp":${values[Number(key.split('-')[1]) - 1]}}`)
+  })
+  assert.equal(old.filter((line, i) => line !== lines[i]).length, values.length)
+  fs.writeFileSync(f.file('archive.jsonl'), old.join('\n') + '\n')
+  const listed = JSON.parse(f.out('list'))
+  assert.equal(listed.length, values.length + 1)
+  for (const row of listed) assert.equal(row.timestamp, row.key === kept ? stamp - 5 : stamp, row.key)
+  assert.deepEqual(f.read('archive.jsonl').trim().split('\n'), lines)
+  f.out('seen', String(stamp - 1))
+  assert.equal(f.out('unread'), `{"ok":true,"unread":${values.length}}\n`)
+  f.out('clear')
+  assert.equal(f.out('list'), '[]\n')
+  assert.equal(f.read('archive.jsonl'), '')
+})
+
+test('a key whose stamp is past the timestamp bound gives timestamp 0, so list does not rewrite the archive each time', t => {
+  const f = fixture(t)
+  const stamp = Date.now() - 1000
+  // A daemon other than Foamy that names its files in microseconds. With
+  // timestamp 0 the rows are past retention, so sync does not keep them.
+  fs.writeFileSync(path.join(f.source, `${stamp}000-1.json`), `{"timestamp":${stamp}000,"app":"A","summary":"S1"}`)
+  fs.writeFileSync(path.join(f.source, `${stamp}000-2.json`), '{"app":"A","summary":"S2"}')
+  f.out('sync')
+  assert.equal(f.read('archive.jsonl'), '')
+  // An older helper archived such a row with a timestamp readers cannot order.
+  fs.writeFileSync(f.file('archive.jsonl'), `{"key":"${stamp}000-3","app":"A","summary":"S3","timestamp":"x"}\n`)
+  assert.equal(f.out('list'), '[]\n')
+  assert.equal(JSON.parse(f.read('archive.jsonl')).timestamp, 0)
+  // Each rewrite wakes the watcher, whose storeChanged starts the next list.
+  const stat = () => { const s = fs.statSync(f.file('archive.jsonl'), {bigint: true}); return [s.ino, s.mtimeNs] }
+  const before = stat()
+  f.out('list')
+  f.out('list')
+  assert.deepEqual(stat(), before)
+})
+
 test('the assets hash covers each sender file as stat -L prints it', t => {
   const f = fixture(t)
   const stamp = Date.now() - 1000, key = `${stamp}-8`
@@ -113,6 +190,45 @@ test('the assets hash covers each sender file as stat -L prints it', t => {
   assert.equal(row.assetSources, sha(`\n${note}\n\n0\n`))
   assert.equal(row.assetsHash, sha(`\n${note}\n\n0\n` + stat))
   assert.equal(row.image, '')
+})
+
+test('an image Foamy names by a percent-encoded file URL is copied from the file it names', t => {
+  const f = fixture(t)
+  // foamy-notifications writes file:// and the path with each byte outside
+  // A-Za-z0-9_.-~!'()*/ percent-encoded: encodeURIComponent of each part.
+  const url = file => 'file://' + file.split('/').map(encodeURIComponent).join('/')
+  const dir = path.join(f.dir, 'a b', 'ü'), literal = path.join(f.dir, 'x%20y')
+  const icon = path.join(dir, 'icon.png'), picture = path.join(dir, 'picture.png'), plain = path.join(literal, 'picture.png')
+  for (const file of [icon, picture, plain]) {
+    fs.mkdirSync(path.dirname(file), {recursive: true})
+    const made = spawnSync('magick', ['-size', '1x1', 'xc:red', file], {encoding: 'utf8'})
+    assert.equal(made.status, 0, made.stderr)
+  }
+  const stamp = Date.now() - 1000, foamy = `${stamp}-1`, other = `${stamp}-2`
+  const row = {timestamp: stamp, app: 'A', summary: 'S', appIcon: url(icon), image: url(picture)}
+  fs.writeFileSync(path.join(f.source, `${foamy}.json`), JSON.stringify(row))
+  // A plain path is the file's own name: its "%20" is not a space.
+  fs.writeFileSync(path.join(f.source, `${other}.json`), JSON.stringify({timestamp: stamp, app: 'A', summary: 'T', image: plain}))
+  f.out('sync')
+  const rows = Object.fromEntries(f.read('archive.jsonl').trim().split('\n').map(line => [JSON.parse(line).key, JSON.parse(line)]))
+  const copy = (key, slot) => `file://${f.store}/images/${key}-${slot}.png`
+  assert.equal(rows[foamy].appIcon, copy(foamy, 'appIcon'))
+  assert.equal(rows[foamy].image, copy(foamy, 'image'))
+  assert.equal(rows[other].image, copy(other, 'image'))
+  for (const [key, slot] of [[foamy, 'appIcon'], [foamy, 'image'], [other, 'image']])
+    assert.ok(fs.statSync(f.file(`images/${key}-${slot}.png`)).size > 0, `${key}-${slot}`)
+  // The assets hash takes the stat of the files the URLs name.
+  const stat = file => spawnSync('stat', ['-Lc', '%d:%i:%s:%y:%z', '--', file], {encoding: 'utf8'}).stdout
+  const sources = `${row.appIcon}\n${row.image}\n\n0\n`
+  assert.equal(rows[foamy].assetsHash, sha(sources + stat(icon) + stat(picture)))
+  // A sender file that is still there but no longer an image is a changed
+  // image, not a cleanup: its old copy is not kept.
+  fs.writeFileSync(icon, 'not an image')
+  fs.writeFileSync(path.join(f.source, `${foamy}.json`), JSON.stringify({...row, body: 'changed'}))
+  const changed = f.exec(['sync'])
+  assert.equal(changed.status, 0, changed.stderr)
+  const after = f.read('archive.jsonl').trim().split('\n').map(line => JSON.parse(line)).find(entry => entry.key === foamy)
+  assert.deepEqual([after.body, after.appIcon, after.image], ['changed', '', copy(foamy, 'image')])
 })
 
 test('tombstones, the clear line and the retention watermark keep their formats', t => {
@@ -189,8 +305,8 @@ test('watch prints its events as fixed lines', async t => {
   fs.writeFileSync(f.file('seen'), '5')
   await until(() => lines.includes('{"event":"seenChanged"}'))
   fs.rmSync(f.store, {recursive: true, force: true})
-  const code = await new Promise(resolve => watch.on('exit', resolve))
-  await new Promise(r => setTimeout(r, 50))
+  // close comes after stdout has ended, so the last line has been read.
+  const code = await new Promise(resolve => watch.on('close', resolve))
   assert.equal(code, 1)
   assert.equal(lines.at(-1), '{"ok":false,"error":"notification source changed; reconnecting"}')
 })

@@ -76,6 +76,24 @@ impl Num {
         self.0.parse().unwrap_or(0.0)
     }
 
+    /// An exact nonnegative integer, including exponent or decimal notation.
+    pub fn exact_uint(&self) -> Option<u64> {
+        let (negative, digits, exponent) = split_number(&self.0)?;
+        if digits == "0" {
+            return Some(0);
+        }
+        if negative {
+            return None;
+        }
+        let significant = digits.trim_end_matches('0');
+        let zeros = i64::try_from(digits.len() - significant.len()).ok()?;
+        let scale = u32::try_from(exponent.checked_add(zeros)?).ok()?;
+        significant
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(10u64.checked_pow(scale)?)
+    }
+
     /// Written without a fraction or exponent (a Python `int`).
     pub fn is_int(&self) -> bool {
         !self.0.contains(['.', 'e', 'E'])
@@ -936,9 +954,10 @@ mod tests {
     fn objects_keep_first_position_and_last_value() {
         assert_eq!(jq_of(r#"{"b":1,"a":2,"b":3}"#), r#"{"b":3,"a":2}"#);
         let value = parse(br#"{"b":1,"a":[1,{"c":2}],"d":{}}"#, Dialect::Jq).unwrap();
+        // `backfill` parses what jq_raw printed of an old row's array again.
         assert_eq!(
-            jq_raw(&value),
-            "{\n  \"b\": 1,\n  \"a\": [\n    1,\n    {\n      \"c\": 2\n    }\n  ],\n  \"d\": {}\n}"
+            parse(jq_raw(&value).as_bytes(), Dialect::Jq),
+            Some(value.clone())
         );
         assert_eq!(
             python(&value, true, false),

@@ -12,7 +12,9 @@
 //! Every subcommand prints JSON (one object or one array, one line),
 //! including failures: `{"ok":false,"error":"<message>"}`, exit 1. An
 //! unknown subcommand prints the usage on standard error and exits 64.
-//! Everything is created with umask 077.
+//! Everything is created with umask 077. A store directory that cannot be
+//! created fails every subcommand but `favicon` with "cannot create
+//! notification store" (the directory and the cause on standard error).
 //!
 //! - `sync` → `{"ok":true,"synced":true}`; errors "cannot normalize
 //!   notification archive", "cannot synchronize notification history"
@@ -36,7 +38,7 @@
 //!   command waits for the lock as long as it takes.
 //! - `seen [STAMP]` → `{"ok":true,"seen":<stamp>}` (reads, or writes
 //!   `STAMP\n`); errors "seen must be a millisecond timestamp", "could not
-//!   save seen"; `unread` → `{"ok":true,"unread":N}`
+//!   save seen", "could not read seen"; `unread` → `{"ok":true,"unread":N}`
 //! - `seed [N]` → `{"ok":true,"seeded":N}`; `backfill` →
 //!   `{"ok":true,"filled":N}`; `prune` → `{"ok":true,"pruned":true}`
 //! - `watch` → archived rows (each the row's own line) and events, one per
@@ -44,6 +46,8 @@
 //!   `{"event":"seenChanged"}`, `{"event":"pruned","keys":[…]}` (Foamy keys
 //!   dropped by retention, at most 1,000 per event, not for stock),
 //!   `{"event":"rewatch"}` (a missing source directory appeared; exit 0).
+//!   With `--ack-removals`, each `r` byte on stdin gets a `removalsDrained`
+//!   event after all rows emitted before that request.
 //!   It runs `LC_ALL=C inotifywait -m -e close_write -e moved_to -e delete
 //!   -e create -e delete_self -e move_self --format '%e|%w%f' <paths>` on the
 //!   store, the source, history, state and handled directories (missing
@@ -73,14 +77,18 @@
 //! appends): `archive.jsonl` (one row per line: key, imageFormat 1,
 //! sourceHash, stockHash, assetsHash, assetSources, desktopEntry, app,
 //! appIcon, summary, body, image, preview, file, fileAction, glyph, urgency,
-//! timestamp, in that order, numbers as written), `images/` (normalized PNG
-//! copies), `dismissed` (tombstones "KEY TS REMOVED_AT SOURCE", SOURCE the
+//! timestamp, in that order, numbers as written; a source timestamp that is
+//! not a number of milliseconds in (0, 1e14) is archived as the key's stamp
+//! when that is in the same range, else as 0, and `sync` and `list` repair
+//! such a row an older helper archived),
+//! `images/` (normalized PNG copies), `dismissed` (tombstones "KEY TS REMOVED_AT SOURCE", SOURCE the
 //! POSIX `cksum` of the source directory), `cleared_at` ("MS"; only rises),
 //! `pruned_through` ("TS KEY"; only rises), `seen`, and `lock` (`flock`, held
 //! for each archive step). Hashes: `sourceHash` is the SHA-256 of the source
 //! file (trailing newlines removed) or stock row, `assetSources` of
 //! "appIcon\nimage\nfile\nNC_PREVIEWS\n", `assetsHash` of that plus `stat -L
-//! -c '%d:%i:%s:%y:%z'` of each sender path. Bounds: source files 128 KiB,
+//! -c '%d:%i:%s:%y:%z'` of each sender path (an image's `file://` URL
+//! percent-decoded, as Foamy writes it). Bounds: source files 128 KiB,
 //! stock arrays 8 MiB and 100 rows (rows 128 KiB), the handled journal's
 //! first 64 KiB, sender images 5 MiB (see `images`).
 //!
@@ -187,7 +195,7 @@ fn run(args: Vec<String>) -> ExitCode {
             or_fail(sync(&mut store));
             print_line(r#"{"ok":true,"synced":true}"#);
         }
-        "watch" => watch::run(&mut store),
+        "watch" => watch::run(&mut store, arg(1) == Some("--ack-removals")),
         "list" => {
             or_fail(store.ensure());
             or_fail(store.request(
@@ -244,11 +252,8 @@ fn run(args: Vec<String>) -> ExitCode {
             or_fail(store.ensure());
             match arg(1) {
                 Some(stamp) => {
-                    if stamp.contains('\n')
-                        || json::parse(stamp.as_bytes(), json::Dialect::Jq).is_none()
-                    {
-                        fail("seen must be a millisecond timestamp");
-                    }
+                    let stamp = store::seen_stamp(stamp.as_bytes())
+                        .unwrap_or_else(|| fail("seen must be a millisecond timestamp"));
                     // A stamp that never reached disk is lost at the next
                     // start (the badge counts seen rows as new again), so
                     // the caller hears it failed instead of `ok`.
@@ -257,12 +262,19 @@ fn run(args: Vec<String>) -> ExitCode {
                     }
                     print_line(&format!("{{\"ok\":true,\"seen\":{stamp}}}"));
                 }
-                None => print_line(&format!("{{\"ok\":true,\"seen\":{}}}", store.seen())),
+                None => {
+                    let stamp = store.seen().unwrap_or_else(|_| fail("could not read seen"));
+                    print_line(&format!("{{\"ok\":true,\"seen\":{stamp}}}"));
+                }
             }
         }
         "unread" => {
             or_fail(store.ensure());
-            print_line(&format!("{{\"ok\":true,\"unread\":{}}}", store.unread()));
+            let seen = store.seen().unwrap_or_else(|_| fail("could not read seen"));
+            print_line(&format!(
+                "{{\"ok\":true,\"unread\":{}}}",
+                store.unread(seen)
+            ));
         }
         "seed" => {
             or_fail(store.ensure());

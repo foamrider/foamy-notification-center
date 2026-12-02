@@ -32,7 +32,11 @@ Item {
   signal clicked
   signal actionRequested(int index)
   signal removeRequested
+  // A click: the pointer takes the cursor from the keys.
   signal pointerUsed
+  // The pointer over the row, at `scenePosition` in the window; the panel
+  // decides whether it moved (see Panel.pointerHovered).
+  signal pointerHovered(point scenePosition)
 
   readonly property bool critical: Number(entry.urgency) === 2
   readonly property real verticalPadding: Style.space(compact ? 8 : 12)
@@ -75,14 +79,17 @@ Item {
     HoverHandler {
       id: hover
       onHoveredChanged: if (hovered)
-        root.pointerUsed()
+        root.pointerHovered(point.scenePosition)
+      onPointChanged: if (hovered)
+        root.pointerHovered(point.scenePosition)
     }
     StackFrame {
+      id: frame
       anchors.fill: parent
       last: root.last
       critical: root.groupCritical
       foreground: root.foreground
-      fill: root.critical ? Qt.tint(Commons.Color.popups.background, Util.alpha(Commons.Color.urgent, 0.09)) : Commons.Color.popups.background
+      fill: root.critical ? frame.criticalFill : frame.rowFill
     }
     Rectangle {
       visible: !root.first
@@ -161,11 +168,13 @@ Item {
         width: parent.width
         height: root.hasPreview ? Math.min(width * 9 / 16, Style.space(104)) : 0
         visible: root.hasPreview
+        clip: true
         source: root.showPreview ? String(root.entry.preview || "") : ""
-        sourceSize.width: Math.round(width * 2)
+        // The helper normalizes both sides to at most 720 px. Decode at that
+        // native size and let the item crop even the narrowest portrait.
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
-        layer.enabled: true
+        layer.enabled: GraphicsInfo.api !== GraphicsInfo.Software
         layer.effect: MultiEffect {
           maskEnabled: true
           maskSource: previewMask
@@ -211,7 +220,7 @@ Item {
             root.actionRequested(index)
           }
           background: Rectangle {
-            color: Qt.tint(Commons.Color.popups.background, Util.alpha(root.foreground, actionButton.hovered ? 0.10 : 0.055))
+            color: frame.actionFillFor(actionButton.hovered)
             Rectangle {
               anchors.top: parent.top
               width: parent.width
@@ -250,7 +259,7 @@ Item {
       radius: FoamyStyle.radius
       color: "black"
       visible: false
-      layer.enabled: true
+      layer.enabled: GraphicsInfo.api !== GraphicsInfo.Software
     }
     FoamyAction {
       id: dismiss
@@ -258,12 +267,19 @@ Item {
       anchors.right: parent.right
       anchors.rightMargin: Style.space(8)
       y: root.verticalPadding - Style.space(3)
-      visible: root.expanded || root.dismissHasCursor
+      // Kept while hovered: the pointer hides the keys' cursor that showed
+      // it on a closed stack, and a click must still dismiss.
+      visible: root.expanded || root.dismissHasCursor || hovered
       opacity: hover.hovered || root.hasCursor ? 1 : 0
       iconName: "x"
       tooltipText: FoamyI18n.t("Dismiss notification")
       foreground: root.foreground
       hasCursor: root.dismissHasCursor
+      // Only the keys put the cursor here (the pointer hides it): the keys' border.
+      cursorByKeys: true
+      // The pointer can reach the button without entering the row anew.
+      onHoveredChanged: if (hovered)
+        root.pointerHovered(hover.point.scenePosition)
       onClicked: {
         root.pointerUsed()
         root.removeRequested()

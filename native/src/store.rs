@@ -42,6 +42,17 @@ pub const REQUEST_LOCK_WAIT: Duration = Duration::from_secs(40);
 /// The error a request answers when [`REQUEST_LOCK_WAIT`] ran out.
 pub const BUSY: &str = "notification store is busy";
 
+/// A millisecond stamp must round-trip exactly through the QML number.
+pub fn seen_stamp(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() > 64 || bytes.contains(&b'\n') {
+        return None;
+    }
+    let Value::Num(stamp) = json::parse(bytes, Dialect::Python)? else {
+        return None;
+    };
+    stamp.exact_uint().filter(|&n| n < (1 << 53))
+}
+
 pub fn now_ms() -> i128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -331,13 +342,18 @@ impl Store {
     }
 
     /// `ensure_store`: the private store, its archive and tombstone files.
+    /// The panel shows the error through its catalog, so it is one fixed
+    /// text; the directory and the cause go to standard error.
     pub fn ensure(&self) -> Result<(), String> {
         for dir in [&self.dir, &self.images] {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)
-                .map_err(|_| format!("cannot create {}", self.dir))?;
+                .map_err(|error| {
+                    eprintln!("notification-center: cannot create {dir}: {error}");
+                    "cannot create notification store".to_string()
+                })?;
         }
         for file in [&self.archive, &self.dismissed] {
             if !fs::metadata(file).is_ok_and(|m| m.is_file()) {
@@ -910,13 +926,16 @@ impl Store {
 
     /// Older records may outlive their sender files: convert their retained
     /// copies before any list is returned. New URLs avoid Qt reusing a
-    /// cached original.
+    /// cached original. A row whose timestamp readers cannot order (written
+    /// before ingest bounded it) gets the one ingest gives it now.
     pub fn normalize_archive(&mut self) -> Step {
         let data = read_file(&self.archive)?;
+        let mut unordered = false;
         let (pending, failed) = per_line(&data, |row| {
             let Some(value) = row else {
                 return Ok(Vec::new());
             };
+            unordered |= !orderable(&value)?;
             let format = value.field("imageFormat")?;
             if matches!(&format, Value::Num(n) if n.f64() == 1.0) {
                 return Ok(Vec::new());
@@ -933,7 +952,7 @@ impl Store {
         if failed {
             return Err(Bad);
         }
-        if pending.is_empty() {
+        if pending.is_empty() && !unordered {
             return Ok(());
         }
         let pending: Vec<Value> = pending
@@ -973,10 +992,17 @@ impl Store {
             let Value::Str(key) = value.field("key")? else {
                 return Err(json::JqError);
             };
-            Ok(vec![match updates.iter().find(|(k, _)| *k == key) {
-                Some((_, update)) if update.truthy() => json::jq(update),
-                _ => json::jq(&value),
-            }])
+            let mut value = match updates.iter().find(|(k, _)| *k == key) {
+                Some((_, update)) if update.truthy() => update.clone(),
+                _ => value,
+            };
+            if !orderable(&value)?
+                && let Value::Obj(object) = &mut value
+            {
+                let source = object.get("timestamp").cloned().unwrap_or(Value::Null);
+                object.insert("timestamp", archived_timestamp(source, &key));
+            }
+            Ok(vec![json::jq(&value)])
         });
         if failed {
             return Err(Bad);
@@ -1174,15 +1200,9 @@ impl Store {
         Ok(json::jq(&Value::Arr(page)))
     }
 
-    /// `unread`: archived rows newer than the seen stamp (0 when either
-    /// cannot be read).
-    pub fn unread(&self) -> String {
-        let seen = slurp(&self.seen)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "0".into());
-        let Some(seen) = json::parse(seen.as_bytes(), Dialect::Jq) else {
-            return "0".into();
-        };
+    /// Count archived rows newer than the validated seen stamp.
+    pub fn unread(&self, seen: u64) -> String {
+        let seen = Value::int(i128::from(seen));
         let Ok(data) = fs::read(&self.archive) else {
             return "0".into();
         };
@@ -1201,20 +1221,17 @@ impl Store {
         count.to_string()
     }
 
-    /// `seen`: the stamp as stored, when it is one JSON value on one line.
-    pub fn seen(&self) -> String {
-        match slurp(&self.seen) {
-            None => "0".into(),
-            Some(text)
-                if !text.contains('\n') && json::parse(text.as_bytes(), Dialect::Jq).is_some() =>
-            {
-                text
-            }
-            Some(_) => "0".into(),
-        }
+    /// Only an absent stamp means the center has never been opened.
+    pub fn seen(&self) -> Step<u64> {
+        let data = match foamy_helper::fs::read_file_limited(Path::new(&self.seen), 64) {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(_) => return Err(Bad),
+        };
+        seen_stamp(data.strip_suffix(b"\n").unwrap_or(&data)).ok_or(Bad)
     }
 
-    pub fn set_seen(&self, stamp: &str) -> Step {
+    pub fn set_seen(&self, stamp: u64) -> Step {
         write_atomic(&self.seen, format!("{stamp}\n").as_bytes())
     }
 
@@ -1318,6 +1335,37 @@ impl Store {
             .custom_flags(OFlags::NOFOLLOW.bits() as i32)
             .open(&self.dismissed);
     }
+}
+
+/// Archived timestamps are milliseconds below 1e14, the bound stock rows
+/// have (stock.rs: below 1e11 seconds).
+const TIMESTAMP_LIMIT: f64 = 1e14;
+
+/// The timestamp a row is archived with: the source's when it is a number in
+/// (0, [`TIMESTAMP_LIMIT`]), else the key's stamp when it is in that range,
+/// else 0. Readers (list, clear, unread, retention) order rows as numbers. In
+/// jq order a string, array or object ranks above every number, and a stamp
+/// in micro- or nanoseconds above every real one: such a row would sort
+/// first, stay unread and survive Clear all. The result always passes
+/// [`orderable`], or `normalize_archive` would rewrite the row on every list.
+pub fn archived_timestamp(source: Value, key: &str) -> Value {
+    let in_range = |value: &Value| matches!(value, Value::Num(n) if n.f64() > 0.0 && n.f64() < TIMESTAMP_LIMIT);
+    if in_range(&source) {
+        return source;
+    }
+    text::key_stamp(key)
+        .and_then(|stamp| json::tonumber(stamp).ok())
+        .map(Value::Num)
+        .filter(in_range)
+        .unwrap_or(Value::int(0))
+}
+
+/// Whether readers can order an archived row: its `.timestamp // 0` is a
+/// number below [`TIMESTAMP_LIMIT`]. A missing, zero or negative one only
+/// hides the row, as it always did.
+fn orderable(row: &Value) -> json::Jq<bool> {
+    let timestamp = row.field("timestamp")?.or(Value::int(0));
+    Ok(matches!(timestamp, Value::Num(n) if n.f64() < TIMESTAMP_LIMIT))
 }
 
 /// Retention's kept rows (as lines) and dropped (key, timestamp) pairs.

@@ -1,8 +1,17 @@
-"""Exercise archive normalization through the real service and visible image controls."""
+"""Exercise archive normalization through the real service and visible image controls.
+
+  python3 tests/images-ui.py                                # offscreen
+  FOAMY_TEST_DESKTOP=1 python3 tests/images-ui.py --desktop  # live Wayland session
+
+Theme icon names do not resolve offscreen (Quickshell.iconPath finds no icon
+theme there, not even a fixture theme on XDG_DATA_DIRS), so offscreen the
+themed-icon step checks only that the archive keeps the name. With --desktop
+it also checks that the stack header draws the theme icon."""
 
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,10 +22,10 @@ sys.path.insert(0, str(KIT / "preview"))
 import hostenv  # noqa: E402  (foamy-kit"s preview/hostenv.py)
 
 source = Path(__file__).resolve().parents[1]
-# Opens real surfaces on the live desktop and takes its keyboard focus: only
-# when asked for (tests/suite.sh runs it with FOAMY_TEST_DESKTOP=1).
-if os.environ.get("FOAMY_TEST_DESKTOP") != "1":
-    raise SystemExit("images-ui: opens real surfaces on the live desktop; set FOAMY_TEST_DESKTOP=1 to run it")
+desktop = "--desktop" in sys.argv
+# --desktop opens real surfaces on the live desktop: only when asked for.
+if desktop and os.environ.get("FOAMY_TEST_DESKTOP") != "1":
+    raise SystemExit("images-ui --desktop: opens real surfaces on the live desktop; set FOAMY_TEST_DESKTOP=1 to run it")
 base = Path(tempfile.mkdtemp(prefix="foamy-center-images-"))
 app = base / "app"
 app.mkdir()
@@ -51,6 +60,7 @@ subprocess.run(
     check=True,
 )
 subprocess.run(["magick", "-size", "1440x900", "gradient:#8aadf4-#a6da95", str(picture)], check=True)
+subprocess.run(["magick", "-size", "8x720", "gradient:", str(app / "portrait.png")], check=True)
 bomb = bytearray(icon.read_bytes())
 frame = bomb.index(b"\xff\xc2")
 bomb[frame + 5 : frame + 9] = (60000).to_bytes(2, "big") * 2
@@ -81,7 +91,7 @@ ShellRoot {
   id: root
   property int activations: 0
   readonly property var entry: store.entries[0] || ({app:"Image test",summary:"Loading",body:"",timestamp:0})
-  readonly property var groups: Model.groupsFor(store.entries,"","none")
+  readonly property var groups: Model.groupsFor(store.entries,"none")
   Plugin.Service { id: store }
   FileView { id: input; path: INPUT_PATH }
   FloatingWindow {
@@ -130,12 +140,24 @@ ShellRoot {
         updated.appIcon="foot";updated.summary="Themed icon retained"
         input.setText(JSON.stringify(updated))
         tryVerify(function(){return root.entry.summary==="Themed icon retained"})
-        compare(root.entry.appIcon,"foot");tryCompare(icon,"status",Image.Ready)
+        compare(root.entry.appIcon,"foot")
+THEMED_CHECK
+        var portraitUrl=Qt.resolvedUrl("portrait.png").toString()
+        row.entry=Object.assign({},root.entry,{preview:portraitUrl})
+        var portrait=imageFor(row,portraitUrl)
+        verify(portrait!==null)
+        tryCompare(portrait,"status",Image.Ready)
+        console.log("Portrait decode",portrait.sourceSize.width,portrait.sourceSize.height)
+        compare(portrait.sourceSize.width,8)
+        compare(portrait.sourceSize.height,720)
       }
     }
   }
 }
-""".replace("INPUT_PATH", json.dumps(str(notification))).replace("SOURCE_ENTRY", json.dumps(entry))
+""".replace("INPUT_PATH", json.dumps(str(notification)))
+    .replace("SOURCE_ENTRY", json.dumps(entry))
+    # The header loads a theme name through the icon theme, which only the desktop has.
+    .replace("THEMED_CHECK", '        tryCompare(icon,"status",Image.Ready)' if desktop else "")
 )
 env = dict(
     os.environ,
@@ -148,15 +170,21 @@ env = dict(
     NC_SRC_HISTORY=str(notifications / "history"),
     NC_STORE=str(base / "state/omarchy-notification-center"),
     PATH=str(cli) + ":" + os.environ["PATH"],
-    QT_QPA_PLATFORM="wayland",
+    QT_QPA_PLATFORM="wayland" if desktop else "offscreen",
     QT_QPA_PLATFORMTHEME="basic",
     QT_STYLE_OVERRIDE="Fusion",
 )
-env["WAYLAND_DISPLAY"] = str(Path(os.environ["XDG_RUNTIME_DIR"]) / os.environ["WAYLAND_DISPLAY"])
-for key in ["DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "QT_QUICK_BACKEND"]:
-    env.pop(key, None)
-# On the live compositor on purpose; the bus is dbus-run-session's own.
-hostenv.isolate(env, base, display=True)
+if desktop:
+    # The compositor's socket, found from the caller's runtime directory.
+    env["WAYLAND_DISPLAY"] = str(Path(os.environ["XDG_RUNTIME_DIR"]) / os.environ["WAYLAND_DISPLAY"])
+    for key in ["DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "QT_QUICK_BACKEND"]:
+        env.pop(key, None)
+else:
+    env["QT_QUICK_BACKEND"] = "software"
+    for key in ["DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"]:
+        env.pop(key, None)
+# The bus is dbus-run-session's own; only --desktop keeps the compositor.
+hostenv.isolate(env, base, display=desktop)
 env.update(hostenv.make(base, app, env=env))
 env["PATH"] = str(cli) + ":" + env["PATH"]
 # qs and dbus-run-session's daemon in one process group, stopped as a whole
@@ -174,6 +202,38 @@ with (
     status = shell.wait(60)
 output = log.read_text()
 print(output)
-print("Image captures:", app)
 hostenv.check(env, output, *hostenv.calls(base))
-assert status == 0 and "IMAGES_UI 2 passed 0 failed" in output
+
+
+def check_preview_pixels(png_path):
+    samples = subprocess.check_output(
+        [
+            "magick",
+            str(png_path),
+            "-format",
+            "%[fx:w],%[fx:h];"
+            "%[fx:p{round(w/2),round(h*0.62)}.r],%[fx:p{round(w/2),round(h*0.62)}.g],%[fx:p{round(w/2),round(h*0.62)}.b];"
+            "%[fx:p{round(w/2),round(h*0.85)}.r],%[fx:p{round(w/2),round(h*0.85)}.g],%[fx:p{round(w/2),round(h*0.85)}.b]",
+            "info:",
+        ],
+        text=True,
+        timeout=5,
+    ).strip()
+    _, top_s, bot_s = samples.split(";")
+    top = [float(c) for c in top_s.split(",")]
+    bot = [float(c) for c in bot_s.split(",")]
+    assert top != bot and top[2] > top[1] and bot[1] > bot[2], (
+        f"{png_path.name}: previewImage drew no gradient pixels (top={top}, bot={bot})"
+    )
+
+
+assert status == 0 and "IMAGES_UI 2 passed 0 failed" in output, f"images-ui failed; log and captures in {base}"
+for capture_name in (
+    "images-wide-dark.png",
+    "images-narrow-dark.png",
+    "images-wide-light.png",
+    "images-narrow-light.png",
+):
+    check_preview_pixels(app / capture_name)
+# Keep the captures only when they are needed to see what failed.
+shutil.rmtree(base)

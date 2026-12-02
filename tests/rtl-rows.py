@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,11 @@ ShellRoot {
    property int removed: 0
    onRemoveRequested: removed++
   }
+  Components.NotificationStackHeader {
+   id: stackHeader; y: 260; width: 420
+   group: ({app:"Chat",label:"Chat",glyph:"\\u{f009a}",entries:[{key:"1-1"}],timestamp:1,critical:false})
+   now: 100000
+  }
   Timer { interval: 300; running:true; onTriggered: test.ready=true }
   TestCase {
    id: test; property bool ready: false; when: ready; name:"NotificationRowDirection"
@@ -56,6 +62,28 @@ ShellRoot {
       var done=false;row.grabToImage(function(result){verify(result.saveToFile(Qt.resolvedUrl((rtl?"rtl-":"ltr-")+width+".png").toString().replace("file://","")));done=true});tryVerify(function(){return done});
      }
     }
+   }
+   // Sender markup is shown as plain text: entities decoded (relays escape up to
+   // three times), allowed tags dropped, a link keeps only its label, and any other
+   // tag stays literal, so nothing can load a file or open a link.
+   function test_markup_is_plain_text() {
+    var saved=row.entry;
+    row.entry={summary:'<b>Bold</b> &amp;amp; <a href="https://x.test">link</a> <3',body:'<img src="file:///etc/passwd">',timestamp:1};
+    var lines=[], column=findChild(row,"notificationRowText");
+    // QtTest messages do not reach the log: say what failed before failing.
+    var check=function(ok,what){if(!ok)console.log("RTL_ROWS FAIL",what); verify(ok,what)};
+    for(var i=0;i<column.children.length;i++){var item=column.children[i]; if(item.textFormat!==undefined){lines.push(item.text); check(item.textFormat===Text.PlainText,"row text "+JSON.stringify(item.text)+" is not plain text")}}
+    check(lines.indexOf("Bold & link <3")>=0, "summary shown as "+JSON.stringify(lines));
+    check(lines.indexOf('<img src="file:///etc/passwd">')>=0, "body shown as "+JSON.stringify(lines));
+    row.entry=saved;
+   }
+   function test_stack_header_bounds_multiline_app_and_clips_avatar() {
+    var check=function(ok,what){if(!ok)console.log("RTL_ROWS FAIL",what); verify(ok,what)};
+    var singleHeight=stackHeader.implicitHeight;
+    var icon=findChild(stackHeader,"notificationAppIcon");
+    check(icon!==null && icon.parent.clip===true, "avatar must clip oversized glyphs");
+    stackHeader.group={app:"Line 1\\nLine 2\\nLine 3",label:"Line 1\\nLine 2\\nLine 3",glyph:"WIDE GLYPH TEXT",entries:[{key:"1-1"}],timestamp:1,critical:false};
+    check(stackHeader.implicitHeight===singleHeight, "multiline header label grew height from "+singleHeight+" to "+stackHeader.implicitHeight);
    }
    onCompletedChanged: if(completed)console.log("RTL_ROWS",qtest_results.passCount,"passed",qtest_results.failCount,"failed")
   }
@@ -92,6 +120,7 @@ with (
     status = shell.wait(60)
 output = log.read_text()
 print(output)
-print("Row captures:", app)
 hostenv.check(env, output, *hostenv.calls(base))
-assert status == 0 and "RTL_ROWS 2 passed 0 failed" in output, output
+assert status == 0 and "RTL_ROWS 4 passed 0 failed" in output, f"rtl-rows failed; log and captures in {base}"
+# Keep the captures only when they are needed to see what failed.
+shutil.rmtree(base)

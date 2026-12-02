@@ -7,7 +7,7 @@ var centerFields = [
   {key:"compact",type:"boolean",label:"Compact view",defaultValue:false},
   {key:"showPreview",type:"boolean",label:"Show pictures",defaultValue:true},
   {key:"keepDays",type:"integer",label:"Keep notifications",unit:"days",defaultValue:30,min:1,max:365},
-  {key:"maxItems",type:"integer",label:"Maximum notifications",defaultValue:1000,min:50,max:10000}
+  {key:"maxItems",type:"integer",label:"Maximum notifications",defaultValue:1000,min:50,max:10000,step:50}
 ]
 var popupFields = [
   {key:"offerSnoozeWhenSharing",type:"boolean",label:"Offer snooze when sharing the screen",defaultValue:true},

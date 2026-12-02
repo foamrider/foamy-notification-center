@@ -1,3 +1,7 @@
+.pragma library
+.import "kit/FoamyText.js" as FoamyText
+.import "BrowserIdentity.js" as DefaultIdentity
+
 var CRITICAL_URGENCY = 2
 
 // Recheck persisted paths at the click boundary, including unmigrated entries.
@@ -66,10 +70,32 @@ function relativeTime(timestamp, now) {
   return Math.floor(minutes / 1440) + "d ago"
 }
 
-function groupsFor(entries, filter, browserGrouping, identity) {
-  identity = identity || (typeof require === "function" ? require("./BrowserIdentity.js") : null)
+function cleanApp(raw) {
+  var folded = String(raw === undefined || raw === null ? "" : raw)
+    .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ")
+    .replace(/ {2,}/g, " ")
+    .trim()
+  return FoamyText.cap(folded || "Unknown app", 1, 120)
+}
+
+function cleanGlyph(raw) {
+  var s = String(raw === undefined || raw === null ? "" : raw).replace(/[\x00-\x20\x7f-\x9f\u2028\u2029]+/g, "")
+  if (!s) return ""
+  var first = s.codePointAt(0)
+  var end = first > 0xffff ? 2 : 1
+  while (end < s.length && end < 8) {
+    var cp = s.codePointAt(end)
+    if ((cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x1f3fb && cp <= 0x1f3ff))
+      end += cp > 0xffff ? 2 : 1
+    else
+      break
+  }
+  return s.slice(0, end)
+}
+
+function groupsFor(entries, browserGrouping, identity) {
+  identity = identity || DefaultIdentity
   browserGrouping = ["browser", "hostname", "none"].indexOf(browserGrouping) >= 0 ? browserGrouping : "browser"
-  var needle = String(filter || "").toLowerCase()
   var byApp = Object.create(null)
   var seen = Object.create(null)
   var groups = []
@@ -82,8 +108,7 @@ function groupsFor(entries, filter, browserGrouping, identity) {
     var entry = sorted[i]
     if (!entry || !entry.key || seen[entry.key]) continue
     seen[entry.key] = true
-    var app = String(entry.app || "Unknown app")
-    if (needle && [app, entry.summary || "", entry.body || ""].join(" ").toLowerCase().indexOf(needle) < 0) continue
+    var app = cleanApp(entry.app)
     var browser = identity && identity.browser(entry)
     var host = identity ? identity.hostname(entry) : ""
     var key = app
@@ -100,15 +125,21 @@ function groupsFor(entries, filter, browserGrouping, identity) {
     if (group.hostname !== host) { group.hostname = ""; group.iconEntry = null }
     // Archived image fields can be avatars; only appIcon identifies the app.
     if (!group.appIcon && entry.appIcon) group.appIcon = String(entry.appIcon)
-    if (!group.glyph && entry.glyph) group.glyph = String(entry.glyph)
+    if (!group.glyph && entry.glyph) {
+      var glyph = cleanGlyph(entry.glyph)
+      if (glyph) group.glyph = glyph
+    }
     group.critical = group.critical || Number(entry.urgency) === CRITICAL_URGENCY
     group.entries.push(entry)
   }
   return groups
 }
 
+// `filter` is the search that `entries` already answer: the store matched them
+// (with full Unicode case folding), so they are not matched again here. A
+// search shows its matches with every stack open.
 function stackRows(entries, expanded, filter, browserGrouping, identity) {
-  var groups = groupsFor(entries, filter, browserGrouping, identity)
+  var groups = groupsFor(entries, browserGrouping, identity)
   var rows = []
   for (var i = 0; i < groups.length; i++) {
     var group = groups[i]

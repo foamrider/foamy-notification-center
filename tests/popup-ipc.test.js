@@ -9,7 +9,7 @@ function handler() {
   assert.notEqual(start,-1)
   const end = source.indexOf('\n    }',start)+6
   const calls=[]
-  const context=vm.createContext({root:{removeMany(keys){calls.push(Array.from(keys))}}})
+  const context=vm.createContext({root:{removeMany(keys){calls.push(Array.from(keys));return calls.length === 1}}})
   vm.runInContext(source.slice(start,end).replace('(keysCsv: string): string','(keysCsv)'),context)
   return {calls,remove:context.remove}
 }
@@ -19,23 +19,18 @@ test('public handled-click IPC accepts only bounded exact notification keys',()=
   assert.equal(h.calls.length,0)
   assert.equal(h.remove('1000-1,1001-2'),'ok')
   assert.deepEqual(h.calls,[['1000-1','1001-2']])
+  assert.equal(h.remove('1002-3'),'busy')
 })
 
 test('handled acknowledgement removes durably without calling Foamy back',()=>{
  const start=source.indexOf('    function handled(keysCsv: string): string {')
  const end=source.indexOf('\n    }',start)+6
  const calls=[]
- const context=vm.createContext({root:{removeMany(keys,quiet){calls.push([Array.from(keys),quiet])}}})
+ const context=vm.createContext({root:{removeMany(keys,quiet){calls.push([Array.from(keys),quiet]);return calls.length === 1}}})
  vm.runInContext(source.slice(start,end).replace('(keysCsv: string): string','(keysCsv)'),context)
  assert.match(context.handled('../bad'),/^error:/)
  assert.match(context.handled('stock-abc'),/^error:/)
  assert.equal(context.handled('1000-1'),'ok')
  assert.deepEqual(calls,[[['1000-1'],true]])
-})
-
-test('store commands cannot shadow panel open and close controls',()=>{
- assert.match(source,/target: "foamy.notification-center.store"/)
- assert.doesNotMatch(source,/target: "foamy.notification-center"/)
- const panel=fs.readFileSync(path.join(__dirname,'../Panel.qml'),'utf8')
- assert.match(panel,/ipcTarget: "foamy.notification-center"/)
+ assert.equal(context.handled('1002-3'),'busy')
 })

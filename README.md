@@ -37,9 +37,13 @@ omarchy plugin add https://github.com/foamrider/foamy-notification-center.git --
 - Click a notification body to open its picture or focus the sending app,
   including the visible card in a collapsed stack.
 - Hover to dismiss a stack or individual notification. The trash clears the panel.
-- Click search or press `/` to filter. Press Escape to close search.
+- Click search or press `/` to filter. The search field opens over the
+  header's title and buttons, and the list stays where it is. Press Escape to
+  close search. An empty search also closes when you click elsewhere or press
+  Down or Enter.
 - Arrow keys (or `h`/`j`/`k`/`l`) move a selection through the list; Up from
-  the first row selects **More options**. Enter or Space opens the selected
+  the first row selects **More options** (not while search is open: the
+  search field covers it). Enter or Space opens the selected
   notification or expands its stack, Right (Left in right-to-left languages)
   selects its X, and Delete or `x` dismisses it. Escape closes the panel.
 - Open **More options (⋯)** to silence/allow notifications, snooze them, or open
@@ -51,8 +55,9 @@ omarchy plugin add https://github.com/foamrider/foamy-notification-center.git --
   timed snooze, so the item is hidden there.
 - Scrolling to the end loads the next 500 notifications; search covers the
   whole archive, not just the loaded part.
-- Clear all stays next to search. Stack dismissal uses the X icon,
-  shown on hover or keyboard selection.
+- Clear all stays next to search in the header and is hidden while the search
+  field is open. Stack dismissal uses the X icon, shown on hover or keyboard
+  selection.
 
 Settings use the same controls as Foamy Bolt and Audio. The **Notification
 center** section changes this list's browser grouping, favicons, compact view,
@@ -329,9 +334,10 @@ node --test tests/*.test.js tests/*.test.cjs
 python3 -I -m unittest discover -s tests -p '*_test.py' -v
 bash tests/kit-check.sh
 python3 tests/browser-ui.py
-FOAMY_TEST_DESKTOP=1 python3 tests/settings-ui.py
+python3 tests/settings-ui.py
 python3 tests/settings-number.py
-FOAMY_TEST_DESKTOP=1 python3 tests/images-ui.py
+python3 tests/images-ui.py
+python3 tests/panel-ui.py
 python3 tests/rtl-rows.py
 python3 tests/scrolling.py
 python3 tests/stock-runtime.py
@@ -355,9 +361,9 @@ kit/native/build-native.sh .           # bin/x86_64, bin/aarch64, native/native.
 kit/native/build-native.sh . --verify  # clean rebuild, byte compare
 bash tests/kit-check.sh
 ```
-`settings-ui.py` and `images-ui.py` require a running Wayland session: they
-open real surfaces on the live desktop and take its keyboard focus, so they
-run only with `FOAMY_TEST_DESKTOP=1` (also in `tests/suite.sh`). The
+Only `motion.py --desktop` and `images-ui.py --desktop` (which also checks that a
+theme icon name draws in a stack header) need a Wayland session and
+`FOAMY_TEST_DESKTOP=1`; the other checks render offscreen. The
 tests load the installed Omarchy 4.5 shell (`/usr/share/omarchy`; only its QML
 and data, never its scripts) through foamy-kit's `preview/hostenv.py`, from the
 kit checkout at `$FOAMY_KIT` (default `~/GitHub/Personal/foamy-kit`): every

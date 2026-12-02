@@ -222,7 +222,7 @@ impl Store {
         let mut assets = sources.clone();
         for asset in [&app_icon, &image_src, &file_src] {
             if text::is_path(asset)
-                && let Some(line) = text::stat_line(text::strip_file_url(asset))
+                && let Some(line) = text::stat_line(&text::sender_path(asset))
             {
                 assets.push_str(&line);
             }
@@ -300,10 +300,10 @@ impl Store {
                 // Sender cleanup is not an image change: keep copies when the same original disappears.
                 if existing.is_some() && ex_format == "1" && *ex_sources == sources_hash {
                     let gone = |path: &str| fs::metadata(path).is_err();
-                    if text::is_path(&app_icon) && gone(text::strip_file_url(&app_icon)) {
+                    if text::is_path(&app_icon) && gone(&text::sender_path(&app_icon)) {
                         icon = ex_icon.clone();
                     }
-                    if text::is_path(&image_src) && gone(text::strip_file_url(&image_src)) {
+                    if text::is_path(&image_src) && gone(&text::sender_path(&image_src)) {
                         image = ex_image.clone();
                     }
                     if !file_src.is_empty() && gone(&file_src) {
@@ -334,14 +334,10 @@ impl Store {
         entry.insert("fileAction", Value::Str(file_action));
         entry.insert("glyph", field(&value, "glyph").or(Value::str("")));
         entry.insert("urgency", field(&value, "urgency").or(Value::int(1)));
-        let timestamp = field(&value, "timestamp").or(Value::int(0));
-        let timestamp = if json::gt(&timestamp, &Value::int(0)) {
-            timestamp
-        } else {
-            let stamp = key.split('-').next().unwrap_or("");
-            json::tonumber(stamp).map_or(Value::int(0), Value::Num)
-        };
-        entry.insert("timestamp", timestamp);
+        entry.insert(
+            "timestamp",
+            store::archived_timestamp(field(&value, "timestamp"), key),
+        );
         let entry = json::jq(&Value::Obj(entry));
 
         if existing.is_some() {
