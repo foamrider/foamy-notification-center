@@ -1,8 +1,8 @@
 # foamy-kit.lock: written by foamy-kit sync.sh; do not edit.
 # Hashes are of each file's body (the file without its stamp line);
 # notices, REVIEW.md and kit/i18n-texts.json are hashed whole. tests/kit-check.sh verifies them.
-version 0.17.1
-source c4f7d2bc89b166e1979f15d77d1c8c6aed53bc7c
+version 0.17.2
+source 589f498f9ee6073b3261eee2fb21d142bf28f324
 components FoamyAction,FoamyClickAway,FoamyClipboard,FoamyCursor,FoamyDropdown,FoamyHeader,FoamyHeroBand,FoamyI18n,FoamyIcon,FoamyInfoNote,FoamyIpc,FoamyMenu,FoamyMotion,FoamyNative,FoamyNumberField,FoamyPalette,FoamyPeerIpc,FoamyPopup,FoamyPrefs,FoamySettings,FoamyShadow,FoamyStyle,FoamyText,FoamyTitleAction,FoamyWheelScroll,SafeTextField
 5079c3e4ecd2ca5399dff48f64327729d8e84916a4c73fbcb9e0491b16014990  .github/workflows/checks.yml
 98bd9e4430551129a6f4c309ee8ba59b66514db5ca1d4c5b7151ec308f6d632b  .github/workflows/verify-native.yml
@@ -55,10 +55,10 @@ f2def0b7d8366350cfe4eccd4ce1fbabad9fc02a8cd6d78e6c9207a43fdd16c5  kit/SafeTextFi
 35e99a5c3fac1c4f170bdda15a0a6edc6a0cd4c6f1d180e7caf880f426cfe903  kit/native/native.py
 90b1a10f5f5005c94031f36fef0ad3d8e705cf4e13372dd8362ef4579e0a93df  kit/node-loader.cjs
 4d9993cf4dd51e24a1f73b83697fa57d74dd6f2c0f8dff4627e1267d055a174d  kit/qmldir
-5d0bb820c3fa3972f9ff144f6a3eeb93f6b45bb9a366ee1cfe9e220787cded2d  kit/rust/foamy-helper/Cargo.toml
+03a078fa4506da58c930d014ac3a0b5a33651804537502ef2211d6c1f02b2017  kit/rust/foamy-helper/Cargo.toml
 5592404e3c4e7163e2f415b7a176ff06d9638d3fd2a0080079905c703395e9d1  kit/rust/foamy-helper/src/child.rs
-9596fa6fae4438602442c80654aaddef2acb4018795ceaa53a1753d3bbaa8b02  kit/rust/foamy-helper/src/favicon.rs
-0d3c31eb230b7c49d9e0ae45886d6add219f6ba988a0337a719d926255149c03  kit/rust/foamy-helper/src/favicon/sqlite.rs
+4dea16f452cebeea19aa67314d201ca4031f648b02b9f5cea646336c96a8d0ce  kit/rust/foamy-helper/src/favicon.rs
+159dd6dfa569f600e3c92b80d3eb25d0718b41225f71ba97e581ad1987f2f477  kit/rust/foamy-helper/src/favicon/sqlite.rs
 09ec5f0307887c7c36715b9ed0410b5eb793c72e182ac53995a9de1680b17a58  kit/rust/foamy-helper/src/favicon/tests.rs
 3c91ccd1b3ba865468cbb8c5f2a056acea7782c22b73e3a1149e3912a201fa0c  kit/rust/foamy-helper/src/fs.rs
 444eba5d6f73ead3d00fecbe31574cfc3c260cd220d162448a12ac28ef0ca13c  kit/rust/foamy-helper/src/hash.rs
@@ -68,8 +68,8 @@ f2def0b7d8366350cfe4eccd4ce1fbabad9fc02a8cd6d78e6c9207a43fdd16c5  kit/SafeTextFi
 387ef6393870794e0ec529e45f91dc207ae9d38fb517ba711658df7298cb8e7f  kit/rust/foamy-helper/src/lock.rs
 d69e33644ccf8d2deacbe064d1b6e0e73e78597bb8593223f1ed6efd7bf35bc6  kit/rust/foamy-helper/src/net.rs
 f33c8ff3e6f096dfbeb42f3bf5ddadd2834b7359f021da210ad8f0bea9c30cf3  kit/rust/foamy-helper/src/process.rs
-177670beb2ecd87d0f3dbcc74c67741990f779b2f1ccd15afce3f6f1893d318e  kit/rust/foamy-helper/src/sandbox.rs
-18a0d61fae84a6508627d702d3fda5c53cc61210d9926c4f7aab88a8909a17cb  kit/rust/foamy-helper/src/sandbox/tests.rs
+42f1433300609e1e2b98d28581618a034c426001d555a30f5bd487a0d7298813  kit/rust/foamy-helper/src/sandbox.rs
+8432a0e41a49b33ce8fb3a09d48443a69a514b0c61ddd867930c56df2366e2f5  kit/rust/foamy-helper/src/sandbox/tests.rs
 dd0546f3d8d9467e3d8704348ea6b9394c48bfc00ebd5bada3223d379e1a38ae  kit/rust/foamy-helper/src/tls.rs
 0aab5b4b47dd8c8530849b0c9540e4c945789e58661f12480d832348786aee6e  kit/rust/release.toml
 824921f5001a1e69101a6dd998f21bee83fe155c3d1ad82aa376aef6d6fbebb4  kit/tooling/validate.py

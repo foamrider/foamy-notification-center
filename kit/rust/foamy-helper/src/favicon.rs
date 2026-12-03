@@ -1,4 +1,4 @@
-// foamy-kit 0.17.1 9596fa6fae4438602442c80654aaddef2acb4018795ceaa53a1753d3bbaa8b02 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.17.2 4dea16f452cebeea19aa67314d201ca4031f648b02b9f5cea646336c96a8d0ce — do not edit; change foamy-kit and run sync
 //! Website favicons from the local caches of Chromium-family browsers,
 //! **without any web request** (cargo feature `favicon`). A port of
 //! foamy-notifications' and foamy-notification-center's
@@ -551,39 +551,10 @@ fn home() -> Result<PathBuf, Failure> {
     if let Some(home) = std::env::var_os("HOME") {
         return Ok(trim(home));
     }
-    passwd_home()
-        .map(trim)
+    // HOME is unset here, so this reads the passwd entry (getpwuid_r).
+    std::env::home_dir()
+        .map(|dir| trim(dir.into_os_string()))
         .ok_or_else(|| Failure::coded("RuntimeError", "could not determine the home directory"))
-}
-
-fn passwd_home() -> Option<OsString> {
-    let mut entry: libc::passwd = unsafe_zeroed_passwd();
-    let mut buffer = vec![0 as libc::c_char; 16384];
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: every pointer is valid for the call: `entry` and `result` are
-    // locals, `buffer` is a live allocation of the given length.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            libc::getuid(),
-            &mut entry,
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    if rc != 0 || result.is_null() || entry.pw_dir.is_null() {
-        return None;
-    }
-    // SAFETY: on success `pw_dir` points to a NUL-terminated string inside
-    // `buffer`, which is still alive.
-    let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
-    Some(std::ffi::OsStr::from_bytes(dir.to_bytes()).to_owned())
-}
-
-fn unsafe_zeroed_passwd() -> libc::passwd {
-    // SAFETY: `struct passwd` is plain old data (pointers and integers), for
-    // which all-zero bytes are a valid value; getpwuid_r fills it in.
-    unsafe { std::mem::zeroed() }
 }
 
 impl Dirs {
