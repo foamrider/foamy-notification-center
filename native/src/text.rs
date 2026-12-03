@@ -390,13 +390,17 @@ fn local_time(seconds: i64, nanos: i64) -> String {
     // 32-bit time64 transition, which does not apply here.
     #[allow(deprecated)]
     let time = seconds as libc::time_t;
-    // SAFETY: an all-zero `tm` is a valid value of this plain C struct.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers refer to live, properly aligned locals.
-    let converted = unsafe { libc::localtime_r(&time, &mut tm) };
-    if converted.is_null() {
+    // SAFETY: an all-zero `tm` is a valid value of this plain C struct (its
+    // integers are zero and its `tm_zone` pointer is null), and both pointers
+    // given to `localtime_r` refer to live, properly aligned locals that
+    // outlive the call.
+    let converted = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        (!libc::localtime_r(&time, &mut tm).is_null()).then_some(tm)
+    };
+    let Some(tm) = converted else {
         return format!("{seconds}.{nanos:09}");
-    }
+    };
     let offset = tm.tm_gmtoff;
     let (sign, offset) = if offset < 0 {
         ('-', -offset)
