@@ -1,4 +1,4 @@
-// foamy-kit 0.17.1 18a0d61fae84a6508627d702d3fda5c53cc61210d9926c4f7aab88a8909a17cb — do not edit; change foamy-kit and run sync
+// foamy-kit 0.17.2 8432a0e41a49b33ce8fb3a09d48443a69a514b0c61ddd867930c56df2366e2f5 — do not edit; change foamy-kit and run sync
 use super::*;
 use std::time::Duration;
 
@@ -746,6 +746,18 @@ fn seccomp_probe_child() {
             "ok".to_string()
         }
     };
+    // One raw system call with up to six integer arguments (the rest 0).
+    fn syscall(number: libc::c_long, args: &[libc::c_long]) -> libc::c_long {
+        let mut padded = [0; 6];
+        padded[..args.len()].copy_from_slice(args);
+        let [a, b, c, d, e, f] = padded;
+        // SAFETY: the probe passes only integers, null pointers (0) and
+        // invalid fds, operations or flags, which the kernel refuses before
+        // it reads or writes memory or starts anything; the exceptions are
+        // getpid (no arguments) and fork, whose child exits at once
+        // (`exit_if_child`).
+        unsafe { libc::syscall(number, a, b, c, d, e, f) }
+    }
     // A child that a call did start exits at once (it is a copy: no shared
     // memory with the probe).
     let exit_if_child = |rc: libc::c_long| {
@@ -755,46 +767,50 @@ fn seccomp_probe_child() {
         }
         rc
     };
+    // Reaps a child that a call did start; not part of the probe's result.
+    let reap = |rc: libc::c_long| {
+        if rc > 0
+            && let Some(pid) = rustix::process::Pid::from_raw(rc as i32)
+        {
+            let _ = rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty());
+        }
+    };
     // 0.6.0's hardening, with arguments the kernel refuses before it would
     // do anything (bad fds, null pointers, an unknown operation or flag), so
     // only the filter answers EPERM.
     let hardening_calls = || {
-        // SAFETY: raw syscalls with null pointers and invalid fds; the
-        // kernel validates them and fails without side effects.
-        unsafe {
-            vec![
-                (
-                    "io_uring_setup",
-                    result(libc::syscall(libc::SYS_io_uring_setup, 0, 0)),
-                ),
-                (
-                    "io_uring_enter",
-                    result(libc::syscall(libc::SYS_io_uring_enter, -1, 0, 0, 0, 0, 0)),
-                ),
-                (
-                    "io_uring_register",
-                    result(libc::syscall(libc::SYS_io_uring_register, -1, 0, 0, 0)),
-                ),
-                (
-                    "add_key",
-                    result(libc::syscall(libc::SYS_add_key, 0, 0, 0, 0, 0)),
-                ),
-                (
-                    "request_key",
-                    result(libc::syscall(libc::SYS_request_key, 0, 0, 0, 0)),
-                ),
-                (
-                    "keyctl",
-                    result(libc::syscall(libc::SYS_keyctl, -1, 0, 0, 0, 0)),
-                ),
-                // UFFD_USER_MODE_ONLY (allowed without privileges) with an
-                // unknown flag: EINVAL.
-                (
-                    "userfaultfd",
-                    result(libc::syscall(libc::SYS_userfaultfd, 1 | 4)),
-                ),
-            ]
-        }
+        vec![
+            (
+                "io_uring_setup",
+                result(syscall(libc::SYS_io_uring_setup, &[0, 0])),
+            ),
+            (
+                "io_uring_enter",
+                result(syscall(libc::SYS_io_uring_enter, &[-1, 0, 0, 0, 0, 0])),
+            ),
+            (
+                "io_uring_register",
+                result(syscall(libc::SYS_io_uring_register, &[-1, 0, 0, 0])),
+            ),
+            (
+                "add_key",
+                result(syscall(libc::SYS_add_key, &[0, 0, 0, 0, 0])),
+            ),
+            (
+                "request_key",
+                result(syscall(libc::SYS_request_key, &[0, 0, 0, 0])),
+            ),
+            (
+                "keyctl",
+                result(syscall(libc::SYS_keyctl, &[-1, 0, 0, 0, 0])),
+            ),
+            // UFFD_USER_MODE_ONLY (allowed without privileges) with an
+            // unknown flag: EINVAL.
+            (
+                "userfaultfd",
+                result(syscall(libc::SYS_userfaultfd, &[1 | 4])),
+            ),
+        ]
     };
     let mut lines = Vec::new();
     if mode == "decoder-self" {
@@ -813,8 +829,7 @@ fn seccomp_probe_child() {
         lines.extend(hardening_calls());
     } else if mode == "x32" {
         // getpid through the x32 ABI: the filter kills the process.
-        // SAFETY: a raw syscall without pointer arguments.
-        let rc = unsafe { libc::syscall(39 | X32_SYSCALL_BIT as libc::c_long) };
+        let rc = syscall(39 | X32_SYSCALL_BIT as libc::c_long, &[]);
         lines.push(("x32", result(rc)));
     } else {
         let thread = std::thread::Builder::new().spawn(|| 7).map(|t| t.join());
@@ -826,18 +841,18 @@ fn seccomp_probe_child() {
         lines.push(("thread", thread));
         // SAFETY: fork in a probe whose child exits at once.
         let fork = exit_if_child(unsafe { libc::fork() } as libc::c_long);
-        if fork > 0 {
-            // SAFETY: reaps the child just started.
-            unsafe { libc::waitpid(fork as libc::pid_t, std::ptr::null_mut(), 0) };
-        }
+        reap(fork);
         lines.push(("fork", result(fork)));
         // The raw clone calls use flags the kernel would refuse (EINVAL), so
         // nothing starts if the filter let them through, and EPERM can only
         // come from the filter. CLONE_SIGHAND without CLONE_VM: a process.
         let clone = |flags: libc::c_int| {
-            // SAFETY: clone with null stack and tid pointers; the kernel
-            // refuses these flags before it would create anything.
-            result(unsafe { libc::syscall(libc::SYS_clone, flags as libc::c_ulong, 0, 0, 0, 0) })
+            // Null stack and tid pointers; the kernel refuses these flags
+            // before it would create anything.
+            result(syscall(
+                libc::SYS_clone,
+                &[flags as libc::c_long, 0, 0, 0, 0],
+            ))
         };
         lines.push(("clone-process", clone(libc::CLONE_SIGHAND)));
         // CLONE_THREAD without CLONE_SIGHAND: the filter lets it pass.
@@ -846,35 +861,27 @@ fn seccomp_probe_child() {
             "clone-thread-newuser",
             clone(libc::CLONE_THREAD | libc::CLONE_NEWUSER),
         ));
-        // SAFETY: clone3 with a null argument structure of size 0.
-        lines.push((
-            "clone3",
-            result(unsafe { libc::syscall(libc::SYS_clone3, 0, 0) }),
-        ));
-        // SAFETY: unshare with flags only.
+        // clone3 with a null argument structure of size 0.
+        lines.push(("clone3", result(syscall(libc::SYS_clone3, &[0, 0]))));
+        // unshare and setns as the libc wrappers make them (one system call
+        // each, -1 and errno on failure). unshare with flags only.
         lines.push((
             "unshare",
-            result(unsafe { libc::unshare(libc::CLONE_NEWUSER) } as libc::c_long),
+            result(syscall(
+                libc::SYS_unshare,
+                &[libc::CLONE_NEWUSER as libc::c_long],
+            )),
         ));
-        // SAFETY: setns on an invalid fd (EBADF unless filtered).
-        lines.push((
-            "setns",
-            result(unsafe { libc::setns(-1, 0) } as libc::c_long),
-        ));
-        // SAFETY: bpf with an invalid command and no attributes.
-        lines.push((
-            "bpf",
-            result(unsafe { libc::syscall(libc::SYS_bpf, -1, 0, 0) }),
-        ));
+        // setns on an invalid fd (EBADF unless filtered).
+        lines.push(("setns", result(syscall(libc::SYS_setns, &[-1, 0]))));
+        // bpf with an invalid command and no attributes.
+        lines.push(("bpf", result(syscall(libc::SYS_bpf, &[-1, 0, 0]))));
         lines.extend(hardening_calls());
         #[cfg(target_arch = "x86_64")]
         {
-            // SAFETY: the fork syscall; a started child exits at once.
-            let rc = exit_if_child(unsafe { libc::syscall(libc::SYS_fork) });
-            if rc > 0 {
-                // SAFETY: reaps the child just started.
-                unsafe { libc::waitpid(rc as libc::pid_t, std::ptr::null_mut(), 0) };
-            }
+            // The fork syscall; a started child exits at once.
+            let rc = exit_if_child(syscall(libc::SYS_fork, &[]));
+            reap(rc);
             lines.push(("sys-fork", result(rc)));
         }
     }
