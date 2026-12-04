@@ -119,9 +119,48 @@ Item {
     id: peer
   }
   readonly property bool foamySource: sourceKind === "foamy" || sourceKind === "legacy"
+  // Foamy runs a sender's command only after the user approved it in Foamy's
+  // own prompt (`storeInfo.commandApproval`). Only such a Foamy is asked to
+  // run a notification's click or buttons, and only through the names only
+  // it has (invokeDefaultWithApproval, invokeCenterActionWithApproval): an
+  // older Foamy that took this one's place answers them with an error and runs
+  // nothing. With any other source the center uses its fixed image opener or
+  // app focus instead.
+  // Set from each storeInfo answer; cleared while the peer changes, so a
+  // cached answer never outlives the Foamy that gave it.
+  property bool peerApproves: false
+  readonly property bool foamyApproves: sourceKind === "foamy" && peerApproves
+  // Counts each new look at the peer (distrustPeer). Every call to Foamy
+  // keeps the number it was made under, and a reply made under an older one
+  // is dropped: a late reply from the Foamy that was replaced can neither
+  // set the source, the gate, the buttons or the list, nor report an error.
+  property int peerGeneration: 0
+
+  // Forget what the last Foamy said about its approval gate, and the buttons
+  // and approved commands read from it.
+  function distrustPeer() {
+    peerGeneration++
+    peerApproves = false
+    liveActions = ({})
+    liveActionsLoading = false
+    liveActionsAgain = false
+    approvedCommands = {
+      state: "loading",
+      commands: []
+    }
+    approvalsError = ""
+    approvalsLoading = false
+    approvalsAgain = false
+    // A press waiting for the old Foamy's answer: the new one may take a press.
+    pressingAction = false
+  }
 
   function resolveSource() {
+    distrustPeer()
+    var generation = peerGeneration
     peer.call("foamy.notifications", "storeInfo", [], function (ok, output) {
+      if (generation !== root.peerGeneration)
+        return
       var info = null
       try {
         info = ok ? JSON.parse(output) : null
@@ -134,10 +173,17 @@ Item {
           return
         }
         root.useSource("foamy", info)
+        root.peerApproves = info.commandApproval === true
+        if (root.peerApproves) {
+          root.refreshLiveActions()
+          root.refreshApprovedCommands()
+        }
         return
       }
       // An older Foamy answers ping but has no storeInfo: its per-file layout.
       peer.call("foamy.notifications", "ping", [], function (pinged, answer) {
+        if (generation !== root.peerGeneration)
+          return
         root.useSource(pinged && String(answer).trim() === "ok" ? "legacy" : "stock", {})
       })
     })
@@ -200,7 +246,7 @@ Item {
   property bool liveActionsLoading: false
   property bool liveActionsAgain: false
   function refreshLiveActions() {
-    if (sourceKind !== "foamy") {
+    if (!foamyApproves) {
       liveActions = ({})
       return
     }
@@ -209,27 +255,109 @@ Item {
       return
     }
     liveActionsLoading = true
+    var generation = peerGeneration
     peer.call("foamy.notifications", "centerActions", [], function (ok, output) {
+      // The peer changed while this was asked: its answer counts for nothing
+      // (distrustPeer already let a new question go).
+      if (generation !== root.peerGeneration)
+        return
       root.liveActionsLoading = false
-      root.liveActions = ok ? Model.parseLiveActions(output) : ({})
+      root.liveActions = ok && root.foamyApproves ? Model.parseLiveActions(output) : ({})
       if (root.liveActionsAgain) {
         root.liveActionsAgain = false
         root.refreshLiveActions()
       }
     })
   }
+  // The commands Foamy runs on a click without asking (its "Always allow"
+  // list), for the settings page. Read and removed over IPC; Foamy owns the
+  // list and only its own prompt adds to it. Re-read when the settings open
+  // and when Foamy says the list changed (`peerChanged approvals`).
+  property var approvedCommands: ({
+      state: "loading",
+      commands: []
+    })
+  property string approvalsError: ""
+  property bool approvalsLoading: false
+  property bool approvalsAgain: false
+  function refreshApprovedCommands() {
+    if (!foamyApproves) {
+      approvedCommands = {
+        state: "loading",
+        commands: []
+      }
+      return
+    }
+    if (approvalsLoading) {
+      approvalsAgain = true
+      return
+    }
+    approvalsLoading = true
+    var generation = peerGeneration
+    peer.call("foamy.notifications", "approvedCommands", [], function (ok, output) {
+      if (generation !== root.peerGeneration)
+        return
+      root.approvalsLoading = false
+      // "failed": this center could not read the list; unlike Foamy's own
+      // "unreadable", that says nothing about which commands Foamy allows.
+      root.approvedCommands = !root.foamyApproves ? {
+        state: "loading",
+        commands: []
+      } : ok ? Model.parseApprovedCommands(output) : {
+        state: "failed",
+        commands: []
+      }
+      if (root.approvalsAgain) {
+        root.approvalsAgain = false
+        root.refreshApprovedCommands()
+      }
+    })
+  }
+  function removeApprovedCommand(argv) {
+    if (!foamyApproves || !Array.isArray(argv))
+      return
+    approvalsError = ""
+    var generation = peerGeneration
+    // An object, not a bare array: `qs ipc call` splits an argument written as [a,b].
+    peer.call("foamy.notifications", "removeApprovedCommand", [JSON.stringify({
+        argv: argv
+      })], function (ok, output) {
+      if (generation !== root.peerGeneration)
+        return
+      var result = ok ? String(output || "").trim() : ""
+      // "missing": already gone, which is what the user asked for.
+      if (result !== "ok" && result !== "missing" && result !== "pending")
+        root.approvalsError = "Couldn't remove the command. Try again."
+      root.refreshApprovedCommands()
+    })
+  }
+
   property bool pressingAction: false
   function pressAction(row, index) {
+    // liveActions holds buttons only while foamyApproves: distrustPeer and
+    // refreshLiveActions empty it otherwise, so a listed button is the gate.
     if (pressingAction || focusProc.running || !row || !/^[0-9]+-[0-9]+$/.test(String(row.key)) || !(index >= 0 && index < (liveActions[row.key] || []).length))
       return
     focusError = ""
     pressingAction = true
-    peer.call("foamy.notifications", "invokeCenterAction", [String(row.key), String(index)], function (ok, output) {
+    var generation = peerGeneration
+    peer.call("foamy.notifications", "invokeCenterActionWithApproval", [String(row.key), String(index)], function (ok, output) {
+      // Whatever the replaced Foamy did with it, it says nothing here, and
+      // a press made since (distrustPeer let it go) stays pressing.
+      if (generation !== root.peerGeneration)
+        return
       root.pressingAction = false
       var result = ok ? String(output || "").trim() : ""
-      // Foamy persists handling, runs the action and tells us `handled`.
-      if (result === "invoked") {
+      // Foamy persists handling, runs the action and tells us `handled`;
+      // "checking": Foamy asks its helper, then runs the command or opens
+      // its prompt on the pop-ups' output, so the panel makes way for it.
+      if (result === "invoked" || result === "checking") {
         root.focusCompleted()
+        return
+      }
+      // Foamy shows its approval prompt; nothing ran, and nothing changes here.
+      if (result === "approval") {
+        root.focusError = "Approve or cancel the command in the pop-up notification."
         return
       }
       root.focusError = result === "busy" ? "This notification is already being opened. Try again." : "This action is no longer available."
@@ -240,7 +368,12 @@ Item {
   property string focusError: ""
   property var focusEntry: null
   property bool invokingDefault: false
+  // The peerGeneration a click asked Foamy under: a reply from a Foamy that
+  // was replaced since counts for nothing.
+  property int focusGeneration: 0
   property bool openingFile: false
+  // A successful focus may dismiss only the version the user clicked.
+  property string focusRevision: ""
   signal focusCompleted
 
   function runFocusCommand(argv) {
@@ -255,13 +388,31 @@ Item {
     focusError = ""
     focusEntry = row
     openingFile = false
+    focusRevision = typeof row.revision === "string" && /^[0-9a-f]{64}$/.test(row.revision) ? row.revision : ""
     if (useDefault === false) {
       focusSendingApp()
       return
     }
+    if (!foamyApproves) {
+      focusWithoutAction()
+      return
+    }
     invokingDefault = true
+    focusGeneration = peerGeneration
     // Probe the running daemon, not an installed plugin that may be disabled.
-    runFocusCommand(["omarchy-shell", "foamy.notifications", "invokeDefault", String(row.key)])
+    runFocusCommand(["omarchy-shell", "foamy.notifications", "invokeDefaultWithApproval", String(row.key)])
+  }
+
+  // Without a live action: an accepted archived picture opens with the fixed
+  // opener; anything else focuses the sending app.
+  function focusWithoutAction() {
+    var command = Model.fileCommand(focusEntry)
+    if (command) {
+      invokingDefault = false
+      openingFile = true
+      runFocusCommand(["bash", root.pluginDir + "/bin/open-notification-image"].concat(command))
+    } else
+      focusSendingApp()
   }
 
   function focusSendingApp() {
@@ -279,30 +430,66 @@ Item {
   function finishFocus(exitCode, exitStatus, output) {
     var succeeded = exitCode === 0 && exitStatus === 0
     if (invokingDefault) {
+      // Whatever the replaced Foamy did with the click, it says nothing here:
+      // no closing, no guidance, no fallback.
+      if (focusGeneration !== peerGeneration) {
+        focusEntry = null
+        return
+      }
       var result = String(output || "").trim()
       if (succeeded && result === "busy") {
         focusError = "This notification is already being opened. Try again."
         focusEntry = null
         return
       }
-      if (!succeeded || result !== "invoked") {
-        // Live sender actions take priority; archived pictures use a fixed opener.
-        var command = Model.fileCommand(focusEntry)
-        if (command) {
-          invokingDefault = false
-          openingFile = true
-          runFocusCommand(["bash", root.pluginDir + "/bin/open-notification-image", command[0] === "omasnap" ? "edit-screenshot" : "view-image", command[1]])
-        } else
-          focusSendingApp()
+      if (succeeded && result === "approval") {
+        // Foamy shows its approval prompt; nothing ran, and nothing changes here.
+        focusError = "Approve or cancel the command in the pop-up notification."
+        focusEntry = null
         return
       }
-      // The daemon owns durable handling of its callback and acknowledges removal.
+      if (!succeeded || result !== "invoked" && result !== "checking") {
+        // Live sender actions take priority.
+        focusWithoutAction()
+        return
+      }
+      // The daemon owns durable handling of its callback and acknowledges
+      // removal. "checking": it asks its helper, then runs the command or
+      // opens its prompt on the pop-ups' output.
       root.focusCompleted()
       focusEntry = null
       return
     }
+    if (openingFile && exitStatus === 0 && exitCode === 5) {
+      // The row changed since the panel showed it: nothing opens and nothing
+      // is removed; the panel reloads to show the present row.
+      openingFile = false
+      focusEntry = null
+      root.load()
+      return
+    }
+    if (openingFile && exitStatus === 0 && (exitCode === 2 || exitCode === 4)) {
+      // The opener refused the copy, or it is gone: focus the app as for a
+      // notification without a picture, keeping the row version the opener
+      // answered for ("revision REVISION").
+      const named = /^revision ([0-9a-f]{64})$/.exec(String(output || "").trim())
+      focusRevision = named ? named[1] : ""
+      openingFile = false
+      focusSendingApp()
+      return
+    }
     if (succeeded) {
-      root.remove(focusEntry.key)
+      // A row leaves history after the opener only while it is still the
+      // version the opener saw ("original REVISION", or the revision before
+      // the app focus). A row whose copy the viewer is opening ("copy"), or
+      // whose version is unknown, stays: removing it deletes the copy or
+      // could delete a newer notification with the same key.
+      const opened = /^original ([0-9a-f]{64})$/.exec(String(output || "").trim())
+      if (openingFile) {
+        if (opened)
+          removeOpened(focusEntry.key, opened[1])
+      } else if (focusRevision)
+        removeOpened(focusEntry.key, focusRevision)
       root.focusCompleted()
     } else if (!openingFile && exitCode === 3 && exitStatus === 0) {
       // Background senders often have no window; retain history without an error.
@@ -312,6 +499,103 @@ Item {
       console.warn(openingFile ? "Notification image opening failed:" : "Notification focus failed:", exitCode, exitStatus)
     }
     focusEntry = null
+  }
+
+  // `opened KEY REVISION` removes the row under the store lock only while it
+  // is unchanged, and tombstones the key as `remove` does (so a later sync
+  // brings no newer row with this key back). Then the panel and Foamy's copy
+  // follow without a second archive write. One call at a time; clicks queue
+  // (at most 100).
+  property var openedQueue: []
+  function removeOpened(key, revision) {
+    // A new round of removals starts without the last one's error.
+    if (!openedProc.running && openedQueue.length === 0 && activeRemovalKeys.length === 0 && pendingRemovalKeys.length === 0)
+      removalError = ""
+    if (openedQueue.length >= 100) {
+      removalError = "Could not dismiss notifications. Try again."
+      console.warn("Notification removal after opening skipped: too many pending")
+      return
+    }
+    openedQueue = openedQueue.concat([[key, revision]])
+    startOpened()
+  }
+  function startOpened() {
+    if (openedProc.running || openedQueue.length === 0)
+      return
+    if (root.helperUnavailable) {
+      // Nothing can run any more: drop what waits and say why.
+      openedQueue = []
+      removalError = FoamyNative.UNAVAILABLE_TEXT
+      return
+    }
+    openedProc.acknowledged = false
+    openedProc.key = openedQueue[0][0]
+    openedProc.command = root.storeCommand(["opened"].concat(openedQueue[0]))
+    openedQueue = openedQueue.slice(1)
+    openedProc.launched = true
+    openedProc.running = true
+  }
+  function finishOpened(exitCode, exitStatus, output) {
+    const succeeded = exitCode === 0 && exitStatus === 0
+    let reply = {}
+    try {
+      reply = JSON.parse(String(output || "")) || {}
+    } catch (error) {
+      reply = {}
+    }
+    const removed = reply.removed
+    // false: the row changed after the click and stays.
+    if (succeeded && removed === true) {
+      if (!openedProc.acknowledged)
+        removedByHelper(openedProc.key)
+      // The row is gone; only an image copy was left behind.
+      if (reply.cleaned === false)
+        console.warn("Notification picture copy could not be deleted:", openedProc.key)
+    } else if (!succeeded || removed !== false) {
+      if (!storeUnavailable(exitCode))
+        removalError = "Could not dismiss notifications. Try again."
+      console.warn("Notification removal after opening failed:", exitCode, exitStatus)
+    }
+    startOpened()
+  }
+  // The helper removed KEY already: hide it and release Foamy's copy as a
+  // finished dismissal does. A dismissal of the same key under way does
+  // this itself when it ends, also when it fails (the row is gone either
+  // way): helperRemovedKeys records the confirmed removal for it.
+  property var helperRemovedKeys: ({})
+  function removedByHelper(key) {
+    if (pendingRemovalKeys.indexOf(key) >= 0 || activeRemovalKeys.indexOf(key) >= 0) {
+      helperRemovedKeys[key] = true
+      return
+    }
+    if (removedKeys[key])
+      return
+    removedKeys[key] = true
+    entries = visibleEntries(entries)
+    unreadSource = visibleEntries(unreadSource)
+    entriesReset()
+    acknowledgeRemoved([key])
+  }
+  Process {
+    id: openedProc
+    property bool acknowledged: false
+    property bool launched: false
+    property string key: ""
+    // The resolved source (tombstone source tag), like every store process.
+    environment: root.storeEnvironment
+    stdout: StdioCollector {
+      id: openedOutput
+    }
+    onExited: function (exitCode, exitStatus) {
+      if (!launched)
+        return
+      launched = false
+      root.finishOpened(exitCode, exitStatus, openedOutput.text)
+    }
+    onRunningChanged: if (!running && launched) {
+      launched = false
+      root.finishOpened(1, 0, "")
+    }
   }
 
   // `launched`: started and not finished yet. A command that can't start
@@ -441,7 +725,7 @@ Item {
     }
     if (additions.size === 0)
       return true
-    if (activeRemovalKeys.length === 0 && pendingRemovalKeys.length === 0)
+    if (activeRemovalKeys.length === 0 && pendingRemovalKeys.length === 0 && !openedProc.running && openedQueue.length === 0)
       removalError = ""
     // Admit the whole batch before marking any row as removed.
     additions.forEach(function (key) {
@@ -468,44 +752,66 @@ Item {
   }
 
   function finishRemoval(exitCode, exitStatus) {
-    var i, j, p
+    var settled = activeRemovalKeys
+    var reloadFailed = false
+    var gone = activeRemovalKeys.slice()
     if (exitCode !== 0 || exitStatus !== 0) {
-      // Release failed tombstones so a reload can restore entries for a retry.
-      for (i = 0; i < activeRemovalKeys.length; i++)
-        delete removedKeys[activeRemovalKeys[i]]
-      if (storeUnavailable(exitCode)) {
-        for (p = 0; p < pendingRemovalKeys.length; p++) {
-          delete removedKeys[pendingRemovalKeys[p]]
-          delete quietRemovalKeys[pendingRemovalKeys[p]]
-        }
-        pendingRemovalKeys = []
-        removalError = FoamyNative.UNAVAILABLE_TEXT
-      } else {
+      // A concurrent opened reply proves its row is gone even on failure.
+      gone = activeRemovalKeys.filter(function (key) {
+        return helperRemovedKeys[key]
+      })
+      if (!storeUnavailable(exitCode) && !root.helperUnavailable && gone.length < activeRemovalKeys.length) {
         removalError = "Could not dismiss notifications. Try again."
         console.warn("Notification dismissal failed:", removeErrors.text)
-        load()
+        reloadFailed = true
       }
-    } else {
-      // Invalidate older list replies immediately. The watcher acknowledges
-      // on its own ordered stdout after every row emitted before this write.
-      archiveRevision++
-      if (watchProc.launched) {
-        drainingRemovalBatches.push(activeRemovalKeys)
-        drainingRemovalCount += activeRemovalKeys.length
-        if (watchProc.running)
-          watchProc.write("r")
-      } else {
-        for (i = 0; i < activeRemovalKeys.length; i++)
-          delete removedKeys[activeRemovalKeys[i]]
-      }
-      releaseNotificationActions(activeRemovalKeys.filter(function (key) {
-        return !quietRemovalKeys[key]
-      }))
     }
-    for (j = 0; j < activeRemovalKeys.length; j++)
-      delete quietRemovalKeys[activeRemovalKeys[j]]
+    // Another process can lose the helper while this batch is running.
+    // Settle the queue with the confirmations we already received.
+    if (root.helperUnavailable) {
+      settled = activeRemovalKeys.concat(pendingRemovalKeys)
+      gone = gone.concat(pendingRemovalKeys.filter(function (key) {
+        return helperRemovedKeys[key]
+      }))
+      pendingRemovalKeys = []
+      removalError = FoamyNative.UNAVAILABLE_TEXT
+    }
+    if (gone.length > 0)
+      acknowledgeRemoved(gone)
+    var confirmed = new Set(gone)
+    settled.forEach(function (key) {
+      if (!confirmed.has(key))
+        delete removedKeys[key]
+      delete quietRemovalKeys[key]
+      delete helperRemovedKeys[key]
+    })
     activeRemovalKeys = []
+    if (reloadFailed)
+      load()
     startRemoval()
+  }
+
+  // Keys gone from the archive: invalidate older list replies immediately.
+  // The watcher acknowledges on its own ordered stdout after every row
+  // emitted before this write; then their tombstones here retire.
+  function acknowledgeRemoved(keys) {
+    // Keep the manual acknowledgement through the older opened reply,
+    // even when the watcher has already drained the tombstone.
+    if (openedProc.launched && keys.indexOf(openedProc.key) >= 0)
+      openedProc.acknowledged = true
+    archiveRevision++
+    if (watchProc.launched) {
+      drainingRemovalBatches.push(keys)
+      drainingRemovalCount += keys.length
+      if (watchProc.running)
+        watchProc.write("r")
+    } else {
+      for (let i = 0; i < keys.length; i++)
+        delete removedKeys[keys[i]]
+    }
+    releaseNotificationActions(keys.filter(function (key) {
+      return !quietRemovalKeys[key]
+    }))
   }
 
   function retireRemovalBatches(all) {
@@ -1185,6 +1491,8 @@ Item {
         root.peerPreferencesChanged()
       else if (what === "actions")
         root.refreshLiveActions()
+      else if (what === "approvals")
+        root.refreshApprovedCommands()
       else
         return "error: unknown"
       return "ok"

@@ -33,13 +33,15 @@ function privateHome() {
   return sandbox
 }
 
-// The real home (and XDG dirs inside it) never reach the helper.
+// The real home (and XDG dirs inside it) never reach the helper. A test's
+// own temporary home may lie inside the real one (TMPDIR under it): what
+// lies inside that temporary home stays.
 function isolated(env) {
   const out = { ...(env || process.env) }
-  const inside = value => value && (value === realHome || value.startsWith(realHome + "/"))
+  const within = (value, dir) => value && (value === dir || value.startsWith(dir + "/"))
   if (!out.HOME || out.HOME === realHome) out.HOME = privateHome()
   for (const name of ["XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"])
-    if (inside(out[name])) delete out[name]
+    if (within(out[name], realHome) && !within(out[name], out.HOME)) delete out[name]
   return out
 }
 
@@ -50,6 +52,7 @@ function command(args) {
 
 module.exports = {
   command,
+  isolated,
   spawnSync(args, options = {}) {
     const [file, argv] = command(args)
     return childProcess.spawnSync(file, argv, { ...options, env: isolated(options.env) })

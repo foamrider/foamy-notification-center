@@ -302,3 +302,178 @@ test('concurrent first loads migrate once and retain valid images after source c
   assert.equal(inspect(a[0].appIcon),'PNG 128x64 1');
   assert.equal(f.entries().length,1);
 });
+
+// The click flow end to end: real ingest, the real `list` reply, Service.qml's
+// fallback after an unavailable live action and the real opener and helper
+// with stub programs on PATH (an installed viewer or editor never starts).
+test('ingest records the digest of an accepted original; a click opens it only while unchanged, else the copy, never a rejected picture', t => {
+  const { focusService } = require('./qml-process.cjs');
+  const sha = file => require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const f = fixture(t);
+  const shot = f.image('shot with spaces.png', '-size', '1440x900', 'xc:steelblue');
+  const changed = f.image('changed shot.png', '-size', '1440x900', 'xc:orange');
+  const digests = { shot: sha(shot), changed: sha(changed) };
+  // A file the sender names with a picture extension that ingest rejects.
+  const disguised = path.join(f.root, 'disguised.png');
+  fs.writeFileSync(disguised, '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>');
+  const unchanged = f.send('', { execArgv: ['omasnap', shot] });
+  const viewed = f.send(shot);
+  const replaced = f.send('', { execArgv: ['omasnap', changed] });
+  const rejected = [f.send(disguised), f.send('', { execArgv: undefined, exec: `viewer ${disguised}` }),
+    f.send('', { execArgv: ['omasnap', disguised] })];
+  f.run();
+  // The sender replaces one file after ingest with another valid picture.
+  fs.copyFileSync(shot, changed);
+  const rows = new Map(JSON.parse(f.run('list').stdout).map(row => [row.key, row]));
+  assert.equal(rows.size, 6);
+  for (const key of [unchanged, viewed]) assert.equal(rows.get(key).fileDigest, digests.shot);
+  assert.equal(rows.get(replaced).fileDigest, digests.changed);
+  // A valid picture with pictures off: no copy is accepted, so none opens.
+  const off = fixture(t);
+  off.env.NC_PREVIEWS = '0';
+  const valid = off.image('valid.png', '-size', '16x16', 'xc:red'), unconverted = off.send(valid);
+  off.run();
+  rows.set(unconverted, JSON.parse(off.run('list').stdout)[0]);
+  rejected.push(unconverted);
+
+  const bin = path.join(f.root, 'opener-bin'), marker = path.join(f.root, 'opened');
+  fs.mkdirSync(bin);
+  for (const name of ['timeout', 'bash', 'setsid', 'sleep', 'jq']) fs.symlinkSync(`/usr/bin/${name}`, path.join(bin, name));
+  for (const name of ['omasnap', 'xdg-open'])
+    fs.writeFileSync(path.join(bin, name), `#!/bin/bash\nprintf '%s\\n%s' ${name} "$1" > "$MARKER"\n`, { mode: 0o755 });
+  function click(row) {
+    const state = focusService();
+    state.pluginDir = path.resolve(__dirname, '..');
+    state.focusNotification(row);
+    state.focusProc.running = false;
+    state.finishFocus(0, 0, 'unavailable');
+    return Array.from(state.focusProc.command);
+  }
+  function opened(key) {
+    const command = click(rows.get(key));
+    assert.deepEqual(command.slice(4, 5), [path.resolve(__dirname, '../bin/open-notification-image')]);
+    fs.rmSync(marker, { force: true });
+    const result = spawnSync(command[0], command.slice(1), { env: { ...f.env, PATH: bin, MARKER: marker }, encoding: 'utf8', timeout: 8000 });
+    assert.equal(result.status, 0, result.stderr);
+    return fs.readFileSync(marker, 'utf8');
+  }
+
+  for (const key of rejected) {
+    const row = rows.get(key);
+    assert.notEqual(row.file, '', `${key}: the sender path should be archived`);
+    assert.equal(row.preview, '');
+    assert.equal(Object.hasOwn(row, 'fileDigest'), false, `${key} has a digest without an accepted preview`);
+    const command = click(row);
+    assert.ok(command[4].endsWith('/bin/focus-notification-app'), `${key} opened ${command.join(' ')}`);
+  }
+  // Full size, and editable, while the original is the accepted file.
+  assert.equal(rows.get(unchanged).fileAction, 'edit-screenshot');
+  assert.equal(opened(unchanged), `omasnap\n${shot}`);
+  assert.equal(opened(viewed), `xdg-open\n${shot}`);
+  // Changed after ingest: the accepted copy, only viewed.
+  const copy = path.join(f.store, 'images', `${replaced}-preview.png`);
+  assert.equal(rows.get(replaced).preview, `file://${copy}`);
+  assert.equal(opened(replaced), `xdg-open\n${copy}`);
+  assert.equal(inspect(copy), 'PNG 720x450 1');
+});
+
+// A sender may name its file through a link to a place that names another
+// file in each process (/proc/self/cwd). The click opens the canonical path
+// of the file the helper hashed, so an editor working in another directory
+// still gets the accepted file.
+test('an original named through a link to /proc/self/cwd opens by the canonical path of the accepted file', t => {
+  const Model = require('./qml-process.cjs').loadJs('Model.js');
+  const sha = file => require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const f = fixture(t);
+  const work = path.join(f.root, 'work');
+  fs.mkdirSync(path.join(work, 'pics'), { recursive: true });
+  const shot = f.image('work/pics/shot.png', '-size', '64x64', 'xc:steelblue');
+  fs.symlinkSync('/proc/self/cwd', path.join(f.root, 'cwd link'));
+  const named = path.join(f.root, 'cwd link', 'pics', 'shot.png');
+  const key = f.send('', { execArgv: ['omasnap', named] });
+  // Ingest and the click run in `work`, where the name leads to the shot.
+  const synced = helper.spawnSync(['sync'], { env: f.env, cwd: work, encoding: 'utf8', timeout: 12000 });
+  assert.equal(synced.status, 0, synced.stderr);
+  const listed = helper.spawnSync(['list'], { env: f.env, cwd: work, encoding: 'utf8' });
+  const row = JSON.parse(listed.stdout).find(row => row.key === key);
+  assert.equal(row.file, named);
+  assert.equal(row.fileDigest, sha(shot));
+  assert.equal(row.fileAction, 'edit-screenshot');
+  // The stub editor works in another directory, as an editor may.
+  const bin = path.join(f.root, 'opener-bin'), marker = path.join(f.root, 'opened');
+  fs.mkdirSync(bin);
+  for (const name of ['setsid', 'sleep', 'jq']) fs.symlinkSync(`/usr/bin/${name}`, path.join(bin, name));
+  fs.writeFileSync(path.join(bin, 'omasnap'), '#!/bin/bash\ncd / || exit 1\nif /usr/bin/cmp -s -- "$1" "$ACCEPTED"; then same=accepted; else same=other; fi\n' +
+    'printf "%s\\n%s" "$1" "$same" > "$MARKER"\n', { mode: 0o755 });
+  const command = Model.fileCommand(row);
+  assert.deepEqual(command, ['edit-screenshot', key, row.revision]);
+  const opened = spawnSync('/usr/bin/bash', [path.resolve(__dirname, '../bin/open-notification-image'), ...command],
+    { cwd: work, env: { ...f.env, PATH: bin, MARKER: marker, ACCEPTED: shot }, encoding: 'utf8', timeout: 8000 });
+  assert.equal(opened.status, 0, opened.stderr);
+  assert.equal(opened.stdout, `original ${row.revision}\n`);
+  assert.equal(fs.readFileSync(marker, 'utf8'), `${fs.realpathSync(shot)}\naccepted`);
+});
+
+test('backfill records the digest of the bytes it converts for an old row, and none when it converts nothing', t => {
+  const f = fixture(t);
+  f.run('list');
+  const shot = f.image('old shot.png', '-size', '64x64', 'xc:green');
+  const timestamp = Date.now(), keys = [`${timestamp}-1`, `${timestamp}-2`];
+  // Old armed rows: one names a picture, one a file that is not one.
+  const notes = path.join(f.root, 'notes.png');
+  fs.writeFileSync(notes, 'not a picture');
+  fs.writeFileSync(path.join(f.store, 'archive.jsonl'), [
+    { key: keys[0], timestamp, execArgv: ['viewer', shot] },
+    { key: keys[1], timestamp, execArgv: ['viewer', notes] },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  f.run('backfill');
+  const rows = new Map(f.entries().map(row => [row.key, row]));
+  const digest = require('node:crypto').createHash('sha256').update(fs.readFileSync(shot)).digest('hex');
+  assert.equal(rows.get(keys[0]).fileDigest, digest);
+  assert.ok(rows.get(keys[0]).preview.endsWith(`/images/${keys[0]}-preview.png`));
+  assert.equal(rows.get(keys[1]).preview, '');
+  assert.equal(Object.hasOwn(rows.get(keys[1]), 'fileDigest'), false);
+});
+
+// The row's digest always describes the bytes its current copy was made from.
+test('an update keeps the digest with a kept copy and takes the new one with a new copy', t => {
+  const sha = file => require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const resend = (f, key, summary) => {
+    const file = path.join(f.source, `${key}.json`);
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), summary }));
+  };
+  const row = (f, key) => f.entries().find(entry => entry.key === key);
+
+  // A text-only update reuses the copy and its digest.
+  const f = fixture(t);
+  const shot = f.image('shot.png', '-size', '64x64', 'xc:steelblue'), digest = sha(shot);
+  const textOnly = f.send(shot), cleanedUp = f.send(f.image('cleaned.png', '-size', '64x64', 'xc:green'));
+  const cleanedDigest = sha(path.join(f.root, 'cleaned.png'));
+  f.run();
+  resend(f, textOnly, 'Updated text');
+  // The sender removed its file, then updated the text: the copy and its digest stay.
+  fs.rmSync(path.join(f.root, 'cleaned.png'));
+  resend(f, cleanedUp, 'Updated after cleanup');
+  f.run();
+  assert.equal(row(f, textOnly).summary, 'Updated text');
+  assert.equal(row(f, textOnly).fileDigest, digest);
+  assert.equal(row(f, cleanedUp).summary, 'Updated after cleanup');
+  assert.equal(row(f, cleanedUp).fileDigest, cleanedDigest);
+  assert.ok(row(f, cleanedUp).preview.endsWith(`/images/${cleanedUp}-preview.png`));
+
+  // The sender changes its file, and removes it while the new copy is made:
+  // the row has the new copy, so it takes the new digest, not the old one.
+  const g = fixture(t);
+  const picture = g.image('picture.png', '-size', '64x64', 'xc:steelblue');
+  const replacement = g.image('replacement.png', '-size', '64x64', 'xc:orange');
+  const key = g.send(picture);
+  g.run();
+  assert.equal(row(g, key).fileDigest, sha(picture));
+  fs.copyFileSync(replacement, picture);
+  const converted = g.image('converted.png', '-size', '8x8', 'xc:orange');
+  g.mockMagick(`output=\${!#}; cp '${converted}' "\${output#PNG:}"; rm -f '${picture}'`);
+  g.run();
+  assert.equal(fs.existsSync(picture), false);
+  assert.equal(inspect(row(g, key).preview), 'PNG 8x8 1');
+  assert.equal(row(g, key).fileDigest, sha(replacement));
+});

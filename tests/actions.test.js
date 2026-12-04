@@ -7,6 +7,8 @@ const vm = require("node:vm")
 const test = require("node:test")
 const Model = require("./qml-process.cjs").loadJs("Model.js")
 const helper = require("./helper.cjs")
+// The revision of a row as the panel shows it (`list` and `watch` give one).
+const SHOWN = "0123456789abcdef".repeat(4)
 
 const panel = fs.readFileSync(path.join(__dirname, "../Panel.qml"), "utf8")
 const start = panel.indexOf("  function activate(")
@@ -33,7 +35,7 @@ function fixture(t) {
   fs.mkdirSync(path.join(source, "history"), { recursive: true })
   const env = { ...process.env, NC_SRC_DIR: source, NC_SRC_HISTORY: path.join(source, "history"),
     NC_STORE: store, NC_PREVIEWS: "0" }
-  return { temp, source, archive: path.join(store, "archive.jsonl"), run(command) {
+  return { temp, source, env, archive: path.join(store, "archive.jsonl"), run(command) {
     const result = helper.spawnSync([command], { env, encoding: "utf8" })
     assert.equal(result.status, 0, result.stderr)
     return JSON.parse(result.stdout)
@@ -120,19 +122,27 @@ test("old commands are ignored before migration, including shell, URL and malfor
   }
 })
 
-test("only absolute raster paths can reach the fixed opener; click settings still override it", () => {
-  for (const file of [undefined, null, {}, [], "", "relative.png", "-option.png", "https://example.test/a.png",
-    "file:///tmp/a.png", "/tmp/a.desktop", "/tmp/a.png.desktop", "/tmp/a.svg", "/tmp/a.png\n", "/tmp/a\u0000.png",
-    '/tmp/a".png', "/tmp/a'.png"]) {
-    assert.equal(Model.isPreviewFile(file), false)
+test("a picture click is offered only for a row with an accepted copy, and passes only the intent, key and shown revision; click settings still override it", () => {
+  const copy = "/state/omarchy-notification-center/images/100-1-preview.png"
+  // `file` is the sender's path; without an accepted copy in `preview` nothing opens.
+  for (const fields of [{}, { file: "/tmp/sender.png" }, { file: "/tmp/sender.png", preview: "" },
+    { preview: "file:///tmp/sender.png" }, { preview: "/state/omarchy-notification-center/images/100-1-preview.png" },
+    { preview: "file:///state/omarchy-notification-center/images/100-2-preview.png" },
+    { preview: "file:///state/omarchy-notification-center/images/100-1-image.png" },
+    { preview: "https://example.test/images/100-1-preview.png" }, { preview: ["file://" + copy] }]) {
+    assert.equal(Model.fileCommand({ key: "100-1", app: "Browser", revision: SHOWN, ...fields }), null, JSON.stringify(fields))
   }
-  for (const file of ["/tmp/preview.png", "/tmp/spaced image.JPG", "/tmp/a.gif", "/tmp/a.webp", "/tmp/a;literal.png"]) {
-    const row = { key: "100-1", app: "Browser", file, execArgv: '["bash", "-c", "command"]' }
-    assert.deepEqual(Model.fileCommand(row), ["xdg-open", file])
+  // Without the revision of the row shown, nothing opens either.
+  for (const revision of [undefined, "", SHOWN.toUpperCase(), SHOWN + "0", 7])
+    assert.equal(Model.fileCommand({ key: "100-1", preview: "file://" + copy, revision }), null, String(revision))
+  assert.equal(Model.fileCommand({ key: 1001, preview: "file:///s/images/1001-preview.png" }), null)
+  for (const [fileAction, intent] of [["", "view-image"], ["edit-screenshot", "edit-screenshot"], ["arbitrary", "view-image"]]) {
+    const row = { key: "100-1", app: "Browser", file: "/tmp/sender.png", fileAction, preview: "file://" + copy, revision: SHOWN }
+    assert.deepEqual(Model.fileCommand(row), [intent, "100-1", SHOWN])
   }
   // "Auto" lets the service try the sender's default action first; "Focus the
   // app" asks for the app window only; "Nothing" does nothing.
-  const row = { key: "100-1", app: "Browser", file: "/tmp/preview.png", execArgv: '["bash", "-c", "command"]' }
+  const row = { key: "100-1", app: "Browser", file: "/tmp/preview.png", preview: "file://" + copy, execArgv: '["bash", "-c", "command"]' }
   for (const [mode, expected] of [["Auto", [[row, true]]], ["Focus the app", [[row, false]]], ["Nothing", []]]) {
     const state = view(mode)
     state.activate(row)
@@ -143,30 +153,65 @@ test("only absolute raster paths can reach the fixed opener; click settings stil
 })
 
 const serviceSource = fs.readFileSync(path.join(__dirname, "../Service.qml"), "utf8")
-function focusService() {
- const state=vm.createContext({focusProc:{running:false},focusEntry:null,focusError:"",invokingDefault:false,openingFile:false,Model,
-  pluginDir:"/plugin",omarchyPath:"/omarchy",removed:[],completed:0,console,
-  remove(key){state.removed.push(key)},focusCompleted(){state.completed++}})
- state.root=state
- for(const name of ["runFocusCommand","focusNotification","focusSendingApp","finishFocus"]) {
-  const start=serviceSource.indexOf(`  function ${name}(`)
-  vm.runInContext(serviceSource.slice(start,serviceSource.indexOf("\n  }",start)+4),state)
- }
- return state
-}
+const { focusService } = require("./qml-process.cjs")
+// Only a Foamy with the approval prompt has invokeDefaultWithApproval: an
+// older one that replaced it answers "Function not found." and runs nothing.
 test("live actions skip focus; missing, stock and older daemons use stock focus",()=>{
  for(const output of ["unavailable","Target not found.","Function not found.",""]) {
   const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi"})
-  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefault","100-1"])
+  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefaultWithApproval","100-1"])
   state.focusProc.running=false;state.finishFocus(0,0,output)
   assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
   assert.equal(state.removed.length,0)
   state.focusProc.running=false;state.finishFocus(0,0,"")
-  assert.deepEqual(Array.from(state.removed),["100-1"]);assert.equal(state.completed,1)
+  assert.deepEqual(Array.from(state.removed),[]);assert.equal(state.completed,1)
  }
  const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi"})
  state.focusProc.running=false;state.finishFocus(0,0,"invoked")
  assert.equal(state.invokingDefault,true);assert.equal(state.removed.length,0);assert.equal(state.completed,1)
+})
+// Foamy runs a sender's command only after its own approval prompt
+// (storeInfo.commandApproval); only such a Foamy is asked to run a click.
+test("without Foamy's approval gate a click never asks Foamy to run a command",()=>{
+ const state=focusService();state.foamyApproves=false
+ state.focusNotification({key:"100-1",app:"Vivaldi"})
+ assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
+ assert.equal(state.invokingDefault,false)
+ const picture=focusService();picture.foamyApproves=false
+ picture.focusNotification({key:"100-1",app:"omarchy-action",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",fileAction:"edit-screenshot",execArgv:'["unsafe"]',revision:SHOWN})
+ assert.deepEqual(Array.from(picture.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/open-notification-image","edit-screenshot","100-1",SHOWN])
+})
+test("a click Foamy is checking closes the panel like a run and opens nothing else",()=>{
+ const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"})
+ const asked=Array.from(state.focusProc.command)
+ state.focusProc.running=false;state.finishFocus(0,0,"checking")
+ assert.deepEqual(Array.from(state.focusProc.command),asked,"no fallback ran")
+ assert.equal(state.completed,1);assert.equal(state.focusError,"");assert.equal(state.removed.length,0)
+})
+// A reply from a Foamy that was replaced while the click ran (distrustPeer
+// counted a new peerGeneration) closes nothing, says nothing, falls back to nothing.
+test("a click's reply from a replaced Foamy counts for nothing",()=>{
+ for(const output of ["invoked","checking","approval","busy","unavailable",""]) {
+  const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"})
+  const asked=Array.from(state.focusProc.command)
+  state.peerGeneration++
+  state.focusProc.running=false;state.finishFocus(output?0:1,0,output)
+  assert.deepEqual(Array.from(state.focusProc.command),asked,output+": no fallback ran")
+  assert.equal(state.focusProc.running,false,output)
+  assert.equal(state.completed,0,output);assert.equal(state.focusError,"",output);assert.equal(state.focusEntry,null,output)
+  // The next click asks under the new generation and counts again.
+  state.focusNotification({key:"100-1",app:"Vivaldi"})
+  state.focusProc.running=false;state.finishFocus(0,0,"invoked")
+  assert.equal(state.completed,1,output)
+ }
+})
+test("a click Foamy holds for approval shows why, keeps the entry and opens nothing else",()=>{
+ const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"})
+ const asked=Array.from(state.focusProc.command)
+ state.focusProc.running=false;state.finishFocus(0,0,"approval")
+ assert.equal(state.focusError,"Approve or cancel the command in the pop-up notification.")
+ assert.deepEqual(Array.from(state.focusProc.command),asked,"no fallback ran")
+ assert.equal(state.focusEntry,null);assert.equal(state.removed.length,0);assert.equal(state.completed,0)
 })
 test("focus failure and busy action retain history; focus-only skips the callback",()=>{
  const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi"},false)
@@ -189,7 +234,7 @@ test("a focus command that can't start runs the next fallback, then reports the 
  const state=focusService()
  state.focusProc=processFixture(serviceSource,"focusProc",state,{focusOutput:{text:""}})
  state.focusNotification({key:"100-1",app:"Vivaldi"})
- assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefault","100-1"])
+ assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefaultWithApproval","100-1"])
  // No timeout / omarchy-shell: no exited(), only running -> false. The stock focus fallback runs.
  state.focusProc.failStart()
  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
@@ -201,7 +246,7 @@ test("a focus command that can't start runs the next fallback, then reports the 
  // A normal end (exited, then running -> false) finishes once.
  state.focusNotification({key:"100-1",app:"Vivaldi"},false)
  state.focusProc.exit(0,0)
- assert.deepEqual(Array.from(state.removed),["100-1"]);assert.equal(state.completed,1);assert.equal(state.focusProc.launched,false)
+ assert.deepEqual(Array.from(state.removed),[]);assert.equal(state.completed,1);assert.equal(state.focusProc.launched,false)
 })
  test("no window silently retains history and clears stale focus feedback",()=>{
  const state=focusService();state.focusError="old error"
@@ -246,28 +291,283 @@ test("a focus command that can't start runs the next fallback, then reports the 
 
 
 test("live image actions win; expired screenshots use the screenshot editor and other pictures use the viewer", () => {
- for (const [fileAction, program] of [["edit-screenshot", "omasnap"], ["", "xdg-open"], ["arbitrary command", "xdg-open"]]) {
-  const row = {key:"100-1",app:"omarchy-action",file:"/tmp/image with spaces.png",fileAction,execArgv:'["unsafe"]'}
+ const copy="/state with spaces/images/100-1-preview.png"
+ for (const [fileAction, intent] of [["edit-screenshot", "edit-screenshot"], ["", "view-image"], ["arbitrary command", "view-image"]]) {
+  const row = {key:"100-1",app:"omarchy-action",file:"/tmp/image with spaces.png",preview:"file://"+copy,fileAction,execArgv:'["unsafe"]',revision:SHOWN}
   const live = focusService(); live.focusNotification(row)
   live.focusProc.running=false; live.finishFocus(0,0,"invoked")
   assert.equal(live.completed,1); assert.equal(live.removed.length,0)
   const expired = focusService(); expired.focusNotification(row)
   expired.focusProc.running=false; expired.finishFocus(0,0,"unavailable")
-  assert.deepEqual(Array.from(expired.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/open-notification-image",program==="omasnap"?"edit-screenshot":"view-image",row.file])
+  assert.deepEqual(Array.from(expired.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/open-notification-image",intent,"100-1",SHOWN])
   assert.equal(expired.removed.length,0)
-  expired.focusProc.running=false; expired.finishFocus(0,0,"")
-  assert.deepEqual(Array.from(expired.removed),[row.key]); assert.equal(expired.completed,1)
+  // The opener names the row version it opened; the removal goes through
+  // `opened`, which removes only that version. Other output removes nothing.
+  const revision="0123456789abcdef".repeat(4)
+  expired.focusProc.running=false; expired.finishFocus(0,0,`original ${revision}\n`)
+  assert.equal(expired.removed.length,0); assert.equal(expired.completed,1)
+  assert.deepEqual(Array.from(expired.openedProc.command),["helper","opened","100-1",revision])
+  expired.openedProc.running=false; expired.finishOpened(0,0,'{"ok":true,"removed":true}\n')
+  assert.deepEqual(Array.from(expired.removed),[row.key])
+  for(const output of ["",'{"ok":true,"removed":false}','{"ok":false,"error":"x"}']) {
+   const changed=focusService(); changed.focusNotification(row)
+   changed.focusProc.running=false; changed.finishFocus(0,0,"unavailable")
+   changed.focusProc.running=false; changed.finishFocus(0,0,`original ${revision}`)
+   changed.openedProc.running=false; changed.finishOpened(output?0:1,0,output)
+   assert.equal(changed.removed.length,0,output); assert.equal(changed.completed,1)
+  }
+  for(const output of ["","original","original "+revision.toUpperCase(),"copy","original "+revision+"0"]) {
+   const other=focusService(); other.focusNotification(row)
+   other.focusProc.running=false; other.finishFocus(0,0,"unavailable")
+   other.focusProc.running=false; other.finishFocus(0,0,output)
+   assert.equal(other.removed.length,0,output); assert.equal(other.openedProc.running,false,output); assert.equal(other.completed,1)
+  }
  }
 })
 test("failed image open retains history for retry, including exit code 3", () => {
- for(const code of [1,3,127]) {
-  const state=focusService(); state.focusNotification({key:"100-1",app:"omarchy-action",file:"/tmp/a.png",fileAction:"edit-screenshot"})
+ for(const code of [1,3,124,127]) {
+  const state=focusService(); state.focusNotification({key:"100-1",app:"omarchy-action",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",fileAction:"edit-screenshot",revision:SHOWN})
   state.focusProc.running=false; state.finishFocus(1,0,"")
-  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/open-notification-image","edit-screenshot","/tmp/a.png"])
+  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/open-notification-image","edit-screenshot","100-1",SHOWN])
   state.focusProc.running=false; state.finishFocus(code,0,"")
   assert.equal(state.removed.length,0); assert.equal(state.completed,0); assert.match(state.focusError,/Could not open the image/)
  }
 })
+test("a refused picture or nothing to open focuses the sending app without an error", () => {
+ for(const code of [2,4]) {
+  const state=focusService(); state.focusNotification({key:"100-1",app:"Vivaldi",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",revision:SHOWN})
+  state.focusProc.running=false; state.finishFocus(0,0,"unavailable")
+  assert.equal(state.focusProc.command[4],"/plugin/bin/open-notification-image")
+  state.focusProc.running=false; state.finishFocus(code,0,"")
+  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
+  assert.equal(state.focusError,""); assert.equal(state.removed.length,0)
+  // No window is the quiet "no window" result, not an image error.
+  state.focusProc.running=false; state.finishFocus(3,0,"")
+  assert.equal(state.focusError,""); assert.equal(state.focusEntry,null); assert.equal(state.removed.length,0)
+ }
+})
+// After the opener opened nothing, the app focus that follows removes the
+// row only as the version the opener answered for; without one it stays. A
+// click on a row without a picture also removes only its own revision.
+test("the app focus after a refused or missing picture removes only the row version the opener named", () => {
+ const revision=SHOWN,row={key:"100-1",app:"Vivaldi",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",revision}
+ const focusAfter=(code,output)=>{
+  const state=focusService(); state.focusNotification(row)
+  state.focusProc.running=false; state.finishFocus(0,0,"unavailable")
+  assert.equal(state.focusProc.command[4],"/plugin/bin/open-notification-image")
+  state.focusProc.running=false; state.finishFocus(code,0,output)
+  assert.equal(state.focusProc.command[4],"/plugin/bin/focus-notification-app")
+  state.focusProc.running=false; state.finishFocus(0,0,"")
+  assert.equal(state.completed,1); assert.equal(state.removed.length,0)
+  return state
+ }
+ for(const code of [2,4]) {
+  assert.deepEqual(Array.from(focusAfter(code,`revision ${revision}\n`).openedProc.command),["helper","opened","100-1",revision],String(code))
+  for(const output of ["","revision","revision "+revision.toUpperCase(),"revision "+revision+"0","original "+revision])
+   assert.equal(focusAfter(code,output).openedProc.running,false,`${code} ${output}`)
+ }
+ // The same click again starts without a revision from the last one.
+ const again=focusAfter(4,`revision ${revision}`)
+ again.focusNotification({...row,preview:""})
+ again.focusProc.running=false; again.finishFocus(0,0,"unavailable")
+ again.focusProc.running=false; again.finishFocus(0,0,"")
+ assert.deepEqual(Array.from(again.removed),[])
+ assert.deepEqual(Array.from(again.openedQueue[0]),["100-1",revision])
+ // No picture, or the app chosen directly: remove the clicked revision.
+ for(const useDefault of [undefined,false]) {
+  const plain=focusService(); plain.focusNotification({...row,preview:""},useDefault)
+  if(useDefault===undefined) { plain.focusProc.running=false; plain.finishFocus(0,0,"unavailable") }
+  assert.equal(plain.focusProc.command[4],"/plugin/bin/focus-notification-app")
+  plain.focusProc.running=false; plain.finishFocus(0,0,"")
+  assert.deepEqual(Array.from(plain.removed),[]); assert.deepEqual(Array.from(plain.openedProc.command),["helper","opened","100-1",revision])
+ }
+})
+
+// The opener answers 5 when the row changed after the panel showed it:
+// nothing opens, nothing is removed, no app is focused, and the panel reloads.
+test("a click on a row that changed since it was shown opens and removes nothing and reloads the panel", () => {
+ const state=focusService()
+ state.focusNotification({key:"100-1",app:"Vivaldi",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",revision:SHOWN})
+ state.focusProc.running=false; state.finishFocus(0,0,"unavailable")
+ const opener=Array.from(state.focusProc.command)
+ assert.equal(opener[4],"/plugin/bin/open-notification-image")
+ state.focusProc.running=false; state.finishFocus(5,0,"")
+ assert.deepEqual(Array.from(state.focusProc.command),opener,"no app focus ran")
+ assert.equal(state.loads,1);assert.equal(state.removed.length,0);assert.equal(state.openedProc.running,false)
+ assert.equal(state.completed,0);assert.equal(state.focusError,"");assert.equal(state.focusEntry,null);assert.equal(state.openingFile,false)
+})
+
+// The queue of `opened` calls on Service.qml's own openedProc handlers, with
+// the real removal bookkeeping.
+function openedService() {
+ const {processFixture}=require("./qml-process.cjs")
+ const source=fs.readFileSync(path.join(__dirname,"../Service.qml"),"utf8")
+ const state=vm.createContext({entries:[],unreadSource:[],removedKeys:{},quietRemovalKeys:{},archiveRevision:0,
+  drainingRemovalBatches:[],drainingRemovalCount:0,removalError:"",loadError:"",helperUnavailable:false,openedQueue:[],
+  pendingRemovalKeys:[],activeRemovalKeys:[],removeBatchSize:200,removeQueueLimit:20000,removeProc:{running:false,command:[]},
+  watchProc:{launched:true,running:true,writes:[],write(data){this.writes.push(data)}},
+  FoamyNative:require("./qml-process.cjs").loadJs("kit/FoamyNative.js"),
+  released:[],resets:0,warnings:[],commands:[],console:{warn(...args){state.warnings.push(args.join(" "))}},
+  helperRemovedKeys:{},removeErrors:{text:""},loads:0,load(){state.loads++},
+  releaseNotificationActions(keys){state.released.push(...keys)},entriesReset(){state.resets++},
+  storeCommand(args){return ["helper"].concat(args)}})
+ state.root=state
+ for(const name of ["removeOpened","startOpened","finishOpened","removedByHelper","acknowledgeRemoved","retireRemovalBatches","visibleEntries","storeUnavailable",
+  "remove","removeMany","startRemoval","finishRemoval"]) {
+  const start=source.indexOf(`  function ${name}(`);assert.notEqual(start,-1,name)
+  vm.runInContext(source.slice(start,source.indexOf("\n  }",start)+4),state)
+ }
+ const output={text:""}
+ state.openedProc=processFixture(source,"openedProc",state,{key:"",openedOutput:output})
+ Object.defineProperty(state.openedProc,"command",{get(){return this._command},set(value){this._command=Array.from(value);state.commands.push(this._command)}})
+ // Ends the running `opened` call with this output.
+ state.finish=(code,text,status=0)=>{ assert.equal(state.openedProc.running,true,"no opened call runs"); output.text=text; state.openedProc.exit(code,status) }
+ return state
+}
+
+test("opened calls run one at a time in order, and a confirmed removal updates the panel and Foamy without writing the archive again", () => {
+ const state=openedService(),a="0".repeat(64),b="1".repeat(64),c="2".repeat(64)
+ state.entries=[{key:"100-1"},{key:"100-2"},{key:"100-3"}];state.unreadSource=[{key:"100-1"},{key:"100-3"}]
+ state.removeOpened("100-1",a);state.removeOpened("100-2",b);state.removeOpened("100-3",c)
+ // One call runs; the others wait.
+ assert.deepEqual(state.commands,[["helper","opened","100-1",a]])
+ state.finish(0,'{"ok":true,"removed":true}\n')
+ assert.deepEqual(Array.from(state.entries,row=>row.key),["100-2","100-3"]);assert.deepEqual(Array.from(state.unreadSource,row=>row.key),["100-3"])
+ assert.deepEqual(state.released,["100-1"]);assert.deepEqual(state.watchProc.writes,["r"]);assert.equal(state.archiveRevision,1)
+ assert.deepEqual(Array.from(state.drainingRemovalBatches,batch=>Array.from(batch)),[["100-1"]]);assert.equal(state.resets,1)
+ // No second archive write: no `remove` started.
+ assert.deepEqual(state.removeProc.command,[]);assert.equal(state.removalError,"")
+ // The next entry starts with its own key (another waits behind it), and
+ // that row goes.
+ assert.deepEqual(state.commands[1],["helper","opened","100-2",b])
+ state.finish(0,'{"ok":true,"removed":true}')
+ assert.deepEqual(Array.from(state.entries,row=>row.key),["100-3"]);assert.deepEqual(state.released,["100-1","100-2"])
+ // A changed row stays without an error.
+ assert.deepEqual(state.commands[2],["helper","opened","100-3",c])
+ state.finish(0,'{"ok":true,"removed":false}')
+ assert.deepEqual(Array.from(state.entries,row=>row.key),["100-3"]);assert.equal(state.removalError,"")
+ assert.deepEqual(state.released,["100-1","100-2"])
+ assert.equal(state.openedProc.running,false);assert.equal(state.commands.length,3)
+ // A key whose finished dismissal waits for the watcher is left alone.
+ state.removeOpened("100-2",b);state.finish(0,'{"ok":true,"removed":true}')
+ assert.deepEqual(state.released,["100-1","100-2"]);assert.equal(state.archiveRevision,2)
+})
+
+// Foamy's copy goes once when `opened` and a dismissal of the same row
+// overlap, whichever ends first and however the dismissal ends.
+test("a removal opened confirms during a dismissal of the same row releases Foamy's copy once", () => {
+ const a="0".repeat(64)
+ for(const dismissal of [0,1]) {
+  // `opened` ends first: the dismissal running (or waiting) ends it.
+  for(const waiting of [false,true]) {
+   const state=openedService()
+   state.entries=[{key:"100-1"},{key:"100-2"}]
+   if(waiting) { state.remove("100-2"); state.removeProc.running=true }
+   state.remove("100-1")
+   state.removeOpened("100-1",a);state.finish(0,'{"ok":true,"removed":true}')
+   assert.deepEqual(state.released,[])
+   if(waiting) { state.removeProc.running=false;state.finishRemoval(0,0);state.released.length=0 }
+   assert.deepEqual(Array.from(state.activeRemovalKeys),["100-1"])
+   state.removeProc.running=false;state.finishRemoval(dismissal,0)
+   assert.deepEqual(state.released,["100-1"],`dismissal ${dismissal} waiting ${waiting}`)
+   assert.equal(state.removedKeys["100-1"],true);assert.deepEqual(Array.from(state.entries,row=>row.key),waiting?[]:["100-2"])
+   // The row is gone: no dismissal error, and no reload to bring it back.
+   assert.equal(state.removalError,"");assert.equal(state.loads,0)
+   assert.deepEqual(Object.keys(state.helperRemovedKeys),[])
+  }
+  // The dismissal ends first.
+  const state=openedService()
+  state.entries=[{key:"100-1"}]
+  state.remove("100-1");state.removeOpened("100-1",a)
+  state.removeProc.running=false;state.finishRemoval(dismissal,0)
+  state.finish(0,dismissal?'{"ok":true,"removed":true}':'{"ok":true,"removed":false}')
+  assert.deepEqual(state.released,["100-1"],`dismissal ${dismissal} first`)
+ }
+})
+
+test("a watcher acknowledgement before the opened reply releases the key once", () => {
+ const state=openedService()
+ state.remove("100-1")
+ state.removeOpened("100-1",SHOWN)
+ state.removeProc.running=false
+ state.finishRemoval(0,0)
+ state.retireRemovalBatches(false)
+ state.finish(0,'{"removed":true}')
+ assert.deepEqual(state.released,["100-1"])
+})
+
+test("a confirmed pending removal settles when another operation loses the helper", () => {
+ const state=openedService()
+ state.remove("100-1")
+ state.removeMany(["100-2","100-3"])
+ state.removeOpened("100-2",SHOWN)
+ state.finish(0,'{"removed":true}')
+ state.storeUnavailable(127)
+ state.removeProc.running=false
+ state.finishRemoval(0,0)
+ assert.deepEqual(state.released,["100-1","100-2"])
+ assert.deepEqual(Array.from(state.pendingRemovalKeys),[])
+ assert.equal(state.removedKeys["100-3"],undefined)
+})
+
+test("opening a picture keeps the dismissal error while the next batch runs", () => {
+ const state=openedService()
+ state.remove("100-1")
+ state.remove("100-2")
+ state.removeProc.running=false
+ state.finishRemoval(1,0)
+ state.removeOpened("100-3",SHOWN)
+ assert.match(state.removalError,/Could not dismiss/)
+})
+
+// A new round of removals starts without the error of the last one.
+test("an opened call started from an idle queue clears the last removal error", () => {
+ const state=openedService(),a="0".repeat(64)
+ state.entries=[{key:"100-1"},{key:"100-2"},{key:"100-3"}]
+ state.removeOpened("100-1",a);state.finish(1,"")
+ assert.match(state.removalError,/Could not dismiss/)
+ state.removeOpened("100-2",a)
+ assert.equal(state.removalError,"")
+ // Behind a running call the error of that round stays until it ends.
+ state.removalError="Could not dismiss notifications. Try again.";state.removeOpened("100-3",a)
+ assert.match(state.removalError,/Could not dismiss/)
+ state.finish(0,'{"ok":true,"removed":true}');state.finish(0,'{"ok":true,"removed":true}')
+ assert.deepEqual(Array.from(state.entries,row=>row.key),["100-1"]);assert.match(state.removalError,/Could not dismiss/)
+})
+
+test("a failed opened call shows the removal error and the queue goes on; a full queue refuses with the error", () => {
+ const state=openedService(),a="0".repeat(64)
+ state.entries=[{key:"100-1"},{key:"100-2"},{key:"100-3"}]
+ state.removeOpened("100-1",a);state.removeOpened("100-2",a);state.removeOpened("100-3",a)
+ // A failed exit that still prints removed:true removes nothing.
+ state.finish(1,'{"ok":true,"removed":true}')
+ assert.equal(state.entries.length,3);assert.deepEqual(state.released,[]);assert.match(state.removalError,/Could not dismiss/)
+ assert.deepEqual(state.commands[1],["helper","opened","100-2",a])
+ // A start that fails (running -> false only) settles and starts the next.
+ state.openedProc.failStart()
+ assert.deepEqual(state.commands[2],["helper","opened","100-3",a]);assert.equal(state.openedProc.running,true)
+ // An unparsable reply is a failure too.
+ state.removalError="";state.finish(0,"not JSON")
+ assert.match(state.removalError,/Could not dismiss/);assert.equal(state.openedProc.running,false)
+ // At most 100 wait behind the running call.
+ state.removalError="";state.removeOpened("200-0",a)
+ for(let i=1;i<=100;i++) state.removeOpened(`200-${i}`,a)
+ assert.equal(state.openedQueue.length,100);assert.equal(state.removalError,"")
+ state.removeOpened("300-1",a)
+ assert.equal(state.openedQueue.length,100);assert.match(state.removalError,/Could not dismiss/)
+ assert.equal(state.openedQueue.some(([key])=>key==="300-1"),false)
+})
+
+test("when the helper is unavailable the opened queue empties and says why", () => {
+ const state=openedService(),a="0".repeat(64)
+ state.removeOpened("100-1",a);state.removeOpened("100-2",a);state.removeOpened("100-3",a)
+ state.finish(127,"")
+ assert.equal(state.helperUnavailable,true);assert.equal(state.openedQueue.length,0);assert.equal(state.openedProc.running,false)
+ assert.equal(state.removalError,state.FoamyNative.UNAVAILABLE_TEXT);assert.equal(state.commands.length,1)
+ state.removalError="";state.removeOpened("100-4",a)
+ assert.equal(state.openedQueue.length,0);assert.equal(state.removalError,state.FoamyNative.UNAVAILABLE_TEXT);assert.equal(state.commands.length,1)
+})
+
 test("only a two-argument Tensaku image action survives as a fixed intent, including migration", t => {
  const f=fixture(t),timestamp=Date.now(),file="/tmp/screenshot with spaces.png"
  const commands=[["tensaku-edit",file],["/usr/bin/tensaku-edit",file],["tensaku-edit",file,"extra"],["/tmp/tensaku-edit",file],["bash","-c","tensaku-edit",file],["other-editor",file],["tensaku-edit","/tmp/a.desktop"]]
@@ -282,31 +582,184 @@ test("only a two-argument Tensaku image action survives as a fixed intent, inclu
  // An old archive with argv migrates, while an already disarmed archive cannot guess the editor.
  fs.writeFileSync(f.archive,JSON.stringify({key:`${timestamp}-99`,timestamp,execArgv:JSON.stringify(commands[0])})+"\n")
  f.run("backfill"); rows=f.run("list"); assertDisarmed(rows)
- assert.equal(rows[0].fileAction,"edit-screenshot"); assert.deepEqual(Model.fileCommand(rows[0]),["omasnap",file])
+ assert.equal(rows[0].fileAction,"edit-screenshot")
+ // Pictures are off in this fixture, so no copy was accepted and nothing opens.
+ assert.equal(rows[0].preview,""); assert.equal(Model.fileCommand(rows[0]),null)
 })
 
-test("fixed image launcher preserves spaces, rejects unsafe paths and reports startup failures without waiting for the editor", async t => {
- const temp=fs.mkdtempSync(path.join(os.tmpdir(),"notification-image-open-"))
+// A store holding archive rows the way ingest writes them, for the opener and
+// the helper's `picture` command; `picture(key, fields)` adds one row whose
+// preview copy was accepted unless `preview` says otherwise. `named` is the
+// images directory as the helper names it from its environment.
+function pictureStore(temp,store=path.join(temp,"a store"),named=path.join(store,"images")) {
+ const images=path.join(store,"images"),rows=[]
+ fs.mkdirSync(images,{recursive:true,mode:0o700})
+ const sha=data=>require("node:crypto").createHash("sha256").update(data).digest("hex")
+ return { store, images, sha,
+  copy(key) { return path.join(images,`${key}-preview.png`) },
+  // Each row's revision as `list` gives it to the panel.
+  revisions() {
+   const result=helper.spawnSync(["list","10000"],{env:{...process.env,HOME:temp,NC_STORE:store},encoding:"utf8",maxBuffer:64*1024*1024})
+   assert.equal(result.status,0,result.stderr)
+   return new Map(JSON.parse(result.stdout).map(row=>[row.key,row.revision]))
+  },
+  picture(key,fields={}) {
+   const copy=path.join(images,`${key}-preview.png`)
+   fs.writeFileSync(copy,"normalized copy")
+   rows.push({key,imageFormat:1,timestamp:Date.now(),app:"omarchy-action",preview:`file://${named}/${key}-preview.png`,file:"",fileAction:"edit-screenshot",...fields})
+   fs.writeFileSync(path.join(store,"archive.jsonl"),rows.map(row=>JSON.stringify(row)).join("\n")+"\n")
+   return copy
+  } }
+}
+
+test("the opener opens the original only while it is unchanged, else the accepted copy for viewing, else nothing; it takes no path", async t => {
+ // Canonical, as the helper names an original.
+ const temp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"notification-image-open-")))
  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
- const file=path.join(temp,"a picture.png"),marker=path.join(temp,"opened")
- fs.writeFileSync(file,"fixture")
+ const p=pictureStore(temp),store=p.store,marker=path.join(temp,"opened"),originals=path.join(temp,"sender files")
+ fs.mkdirSync(originals)
+ const original=(name,data="original picture")=>{ const file=path.join(originals,name); fs.writeFileSync(file,data); return file }
+ const accepted=p.sha("original picture")
+ const file=original("shot one.png")
+ p.picture("100-1",{file,fileDigest:accepted})
+ // Replaced by another picture, by a link to identical bytes, deleted, grown past the bound.
+ p.picture("100-2",{file:original("two.png","another valid picture"),fileDigest:accepted})
+ const target=original("target.png");fs.symlinkSync(target,path.join(originals,"three.png"))
+ p.picture("100-3",{file:path.join(originals,"three.png"),fileDigest:accepted})
+ p.picture("100-4",{file:path.join(originals,"deleted.png"),fileDigest:accepted})
+ const big=Buffer.alloc(5*1024*1024+1,1)
+ p.picture("100-5",{file:original("big.png",big),fileDigest:p.sha(big)})
+ // A row written before digests (and one with a non-picture path) opens the copy.
+ p.picture("100-6",{file:original("old.png")})
+ p.picture("100-7",{file:original("notes.txt"),fileDigest:accepted})
+ // No accepted preview, no copy left, a linked copy: nothing opens.
+ p.picture("100-8",{file:original("rejected.png"),fileDigest:accepted,preview:""})
+ fs.rmSync(p.picture("100-9",{file:original("gone copy.png","changed"),fileDigest:accepted}))
+ const linked=p.picture("100-10",{file:original("linked copy.png","changed"),fileDigest:accepted})
+ fs.rmSync(linked);fs.symlinkSync(target,linked)
+ // Without its copy a row opens nothing, even with an unchanged original.
+ fs.rmSync(p.picture("100-11",{file:original("unchanged without copy.png"),fileDigest:accepted}))
+ // `sub/link/..` reaches another directory through the link for the kernel,
+ // but a viewer collapses it by name: the copy, never that path.
+ fs.mkdirSync(path.join(originals,"real/inner"),{recursive:true});fs.mkdirSync(path.join(originals,"sub"))
+ fs.symlinkSync(path.join(originals,"real/inner"),path.join(originals,"sub/link"))
+ fs.writeFileSync(path.join(originals,"real/dotted.png"),"original picture")
+ p.picture("100-12",{file:path.join(originals,"sub")+"/link/../dotted.png",fileDigest:accepted})
+ p.picture("100-13",{file:originals+"/./target.png",fileDigest:accepted})
+ // A C1 control character (U+0085) in the name.
+ p.picture("100-14",{file:original("next\u0085line.png"),fileDigest:accepted})
+ // Another row's archived copy named as an original, directly or through a
+ // linked parent: never editable, only this row's own copy.
+ const other=p.copy("100-1")
+ fs.symlinkSync(p.images,path.join(temp,"images link"))
+ p.picture("100-15",{file:other,fileDigest:p.sha("normalized copy")})
+ p.picture("100-16",{file:path.join(temp,"images link","100-1-preview.png"),fileDigest:p.sha("normalized copy")})
+ // An unchanged original that is not a screenshot opens, but never in the editor.
+ const notShot=original("not a screenshot.png")
+ p.picture("100-17",{file:notShot,fileDigest:accepted,fileAction:""})
+ // An empty component: the kernel reads `//dir` and `a//b` as `/dir` and
+ // `a/b`, but Qt reads `//var/…` as host `var` and `///…` as no file.
+ p.picture("100-18",{file:"/"+file,fileDigest:accepted})
+ p.picture("100-19",{file:"//"+file,fileDigest:accepted})
+ p.picture("100-20",{file:originals+"//shot one.png",fileDigest:accepted})
+ // A hard link outside the store to a cached copy, of another row and of the
+ // same row, and an original that has a second name: the copy, never editable.
+ fs.linkSync(other,path.join(originals,"hard other.png"))
+ p.picture("100-21",{file:path.join(originals,"hard other.png"),fileDigest:p.sha("normalized copy")})
+ p.picture("100-22",{file:path.join(originals,"hard own.png"),fileDigest:p.sha("normalized copy")})
+ fs.linkSync(p.copy("100-22"),path.join(originals,"hard own.png"))
+ fs.linkSync(original("two names.png"),path.join(temp,"second name.png"))
+ p.picture("100-23",{file:path.join(originals,"two names.png"),fileDigest:accepted})
+ // A store file outside images/ is no original either.
+ fs.writeFileSync(path.join(store,"outside images.png"),"original picture")
+ p.picture("100-24",{file:path.join(store,"outside images.png"),fileDigest:accepted})
+ // The row is chosen by its key field: an earlier row naming the key in its
+ // text (with an unchanged original) is not it.
+ p.picture("100-25",{file:original("decoy.png"),fileDigest:accepted,summary:"100-26",body:'{"key":"100-26"} "key":"100-26"'})
+ p.picture("100-26",{file:original("changed 26.png","changed"),fileDigest:accepted})
+ // Names that lead to another file in each process: through the working
+ // directory (the helper and the opener run in temp), a link to /proc, or
+ // an open directory (/dev/fd/3).
+ p.picture("100-27",{file:"/proc/self/cwd/sender files/shot one.png",fileDigest:accepted})
+ fs.symlinkSync("/proc",path.join(temp,"proc link"))
+ p.picture("100-28",{file:path.join(temp,"proc link/self/cwd/sender files/shot one.png"),fileDigest:accepted})
+ p.picture("100-29",{file:"/dev/fd/3/shot one.png",fileDigest:accepted})
+ // U+FFFD, which the opener refuses (jq's reading of bytes that are not UTF-8).
+ p.picture("100-30",{file:original("re\ufffdplaced.png"),fileDigest:accepted})
+ // A link to a place that names another file in each process: the original
+ // by the canonical path of the file hashed, never the alias a viewer would
+ // resolve in its own working directory or open files.
+ fs.symlinkSync("/proc/self/cwd",path.join(temp,"cwd link"))
+ p.picture("100-31",{file:path.join(temp,"cwd link/sender files/shot one.png"),fileDigest:accepted})
+ fs.symlinkSync("/dev/fd/3",path.join(temp,"fd link"))
+ p.picture("100-32",{file:path.join(temp,"fd link/shot one.png"),fileDigest:accepted})
+ // An original that stays under /dev (not through /proc): never opened.
+ const shm=fs.mkdtempSync("/dev/shm/notification-image-");t.after(()=>fs.rmSync(shm,{recursive:true,force:true}))
+ fs.writeFileSync(path.join(shm,"shot.png"),"original picture")
+ p.picture("100-33",{file:path.join(shm,"shot.png"),fileDigest:accepted})
  // Only these stubs and the launcher's own tools are on PATH, so an installed
  // omasnap, tensaku-edit or xdg-open is never chosen (or started).
  const bin=path.join(temp,"bin");fs.mkdirSync(bin)
- for(const name of ["jq","sleep","setsid"]) fs.symlinkSync("/usr/bin/"+name,path.join(bin,name))
- for(const program of ["omasnap","xdg-open"]) fs.writeFileSync(path.join(bin,program),'#!/bin/bash\nprintf "%s" "$1" > "$MARKER"\nexit "${OPEN_CODE:-0}"\n',{mode:0o755})
+ for(const name of ["sleep","setsid","jq"]) fs.symlinkSync("/usr/bin/"+name,path.join(bin,name))
+ for(const program of ["omasnap","xdg-open"]) fs.writeFileSync(path.join(bin,program),`#!/bin/bash\nprintf "%s\\n%s" ${program} "$1" > "$MARKER"\nexit "\${OPEN_CODE:-0}"\n`,{mode:0o755})
  const helper=path.join(__dirname,"../bin/open-notification-image")
- const run=(intent,image,extra={})=>spawnSync("/usr/bin/bash",[helper,intent,image],{env:{...process.env,PATH:bin,MARKER:marker,...extra},encoding:"utf8",timeout:2000})
- for(const intent of ["edit-screenshot","view-image"]) {
-  assert.equal(run(intent,file).status,0);assert.equal(fs.readFileSync(marker,"utf8"),file)
-  assert.equal(run(intent,file,{OPEN_CODE:"3"}).status,3)
+ const run=(args,extra={})=>{
+  fs.rmSync(marker,{force:true})
+  return spawnSync("/usr/bin/bash",[helper,...args],{cwd:temp,env:{...process.env,HOME:temp,PATH:bin,MARKER:marker,NC_STORE:store,...extra},encoding:"utf8",timeout:4000})
  }
- for(const invalid of ["-option.png","/tmp/a.png\n","/tmp/a.desktop","/tmp/a.svg","https://example.test/a.png"]) assert.equal(run("edit-screenshot",invalid).status,2)
- assert.equal(run("edit-screenshot",path.join(temp,"missing.png")).status,4)
- assert.equal(run("arbitrary-command",file).status,2)
+ const opened=()=>fs.existsSync(marker)?fs.readFileSync(marker,"utf8"):"nothing"
+ // A click hands over the revision the panel shows (from `list`).
+ const shown=p.revisions()
+ const click=(intent,key,extra)=>run([intent,key,shown.get(key)||SHOWN],extra)
+ assert.equal(click("view-image","100-1").status,0);assert.equal(opened(),`xdg-open\n${file}`)
+ assert.equal(click("edit-screenshot","100-1").status,0);assert.equal(opened(),`omasnap\n${file}`)
+ for(const key of ["100-2","100-3","100-4","100-5","100-6","100-7","100-12","100-13","100-14","100-15","100-16",
+  "100-18","100-19","100-20","100-21","100-22","100-23","100-24","100-26","100-27","100-28","100-30","100-33"]) {
+  for(const intent of ["edit-screenshot","view-image"]) {
+   const result=click(intent,key)
+   assert.equal(result.status,0,`${key} ${result.stderr}`);assert.equal(opened(),`xdg-open\n${p.copy(key)}`,`${key} ${intent}`)
+  }
+ }
+ for(const key of ["100-8","100-9","100-10","100-11","100-99"]) {
+  assert.equal(click("edit-screenshot",key).status,4,key);assert.equal(opened(),"nothing",key)
+ }
+ // The helper itself: what may open, and that a key without a row opens nothing.
+ // The revision names the row version the answer is for.
+ const revisions=new Map()
+ const directory=fs.openSync(originals,"r");t.after(()=>fs.closeSync(directory))
+ const picture=key=>{
+  const result=require("./helper.cjs").spawnSync(["picture",key,shown.get(key)||SHOWN],{cwd:temp,env:{...process.env,HOME:temp,NC_STORE:store},encoding:"utf8",
+   stdio:["ignore","pipe","pipe",directory]})
+  assert.equal(result.status,0,result.stderr)
+  const {revision,...reply}=JSON.parse(result.stdout)
+  assert.match(revision,reply.file?/^[0-9a-f]{64}$/:/^$/,key);revisions.set(key,revision)
+  return reply
+ }
+ assert.deepEqual(picture("100-1"),{ok:true,file,copy:false,edit:true})
+ assert.deepEqual(picture("100-17"),{ok:true,file:notShot,copy:false,edit:false})
+ for(const key of ["100-31","100-32"]) assert.deepEqual(picture(key),{ok:true,file,copy:false,edit:true},key)
+ assert.equal(click("edit-screenshot","100-31").status,0);assert.equal(opened(),`omasnap\n${file}`)
+ assert.equal(click("edit-screenshot","100-17").status,0);assert.equal(opened(),`xdg-open\n${notShot}`)
+ for(const key of ["100-2","100-15","100-18","100-19","100-20","100-21","100-22","100-23","100-24","100-26","100-27","100-28","100-29","100-30","100-33"])
+  assert.deepEqual(picture(key),{ok:true,file:p.copy(key),copy:true,edit:false},key)
+ assert.deepEqual(picture("100-99"),{ok:true,file:"",copy:false,edit:false})
+ assert.equal(new Set(revisions.values()).size,revisions.size)
+ for(const [key,revision] of revisions) if(revision) assert.equal(revision,shown.get(key),key)
+ // The opener says what it opened: the center keeps a row whose copy is open.
+ assert.equal(click("view-image","100-1").stdout,`original ${revisions.get("100-1")}\n`)
+ assert.equal(click("view-image","100-2").stdout,"copy\n")
+ // A path from the caller is never taken; bad keys, intents and revisions are refused.
+ const rev=shown.get("100-1")
+ for(const args of [["view-image","100-1",file],["view-image","100-1",p.copy("100-1")],["view-image",file,rev],["view-image","100-1"],["view-image"],
+  ["view-image","100-1",rev,file],["view-image","100-1",rev.toUpperCase()],["view-image","100-1",rev+"\n"],
+  ["view-image","../x",rev],["view-image","100-1\n",rev],["arbitrary-command","100-1",rev],[]]) {
+  assert.equal(run(args).status,2,JSON.stringify(args));assert.equal(opened(),"nothing",JSON.stringify(args))
+ }
+ // The program's own early failure is 1, never a refusal (2) or nothing to open (4).
+ for(const code of ["2","3","4"]) assert.equal(click("view-image","100-1",{OPEN_CODE:code}).status,1)
  const unavailable=path.join(temp,"unavailable");fs.mkdirSync(unavailable)
  fs.symlinkSync("/usr/bin/jq",path.join(unavailable,"jq"))
- assert.equal(run("edit-screenshot",file,{PATH:unavailable}).status,127)
+ assert.equal(click("edit-screenshot","100-1",{PATH:unavailable}).status,127)
  // A long-lived editor must not hold the center's process or output pipes
  // open: spawnSync returns only after the launcher exited and its stdout and
  // stderr closed, so a launcher that waits for the editor hits the timeout.
@@ -322,7 +775,7 @@ test("fixed image launcher preserves spaces, rejects unsafe paths and reports st
   return pid
  }
  try {
-  const result=spawnSync("/usr/bin/bash",[helper,"edit-screenshot",file],{env:{...process.env,PATH:bin,PIDFILE:pidFile},encoding:"utf8",timeout:5000,detached:true})
+  const result=spawnSync("/usr/bin/bash",[helper,"edit-screenshot","100-1",rev],{env:{...process.env,HOME:temp,PATH:bin,PIDFILE:pidFile,NC_STORE:store},encoding:"utf8",timeout:5000,detached:true})
   assert.equal(result.error,undefined);assert.equal(result.signal,null);assert.equal(result.status,0,result.stderr)
   // The editor still runs in its own session: killing the timed launcher's
   // process group (`timeout --kill-after=1s 5s`) must not kill the opened viewer.
@@ -343,6 +796,314 @@ test("fixed image launcher preserves spaces, rejects unsafe paths and reports st
  }
 })
 
+// A click reads the archive one bounded line at a time: an archive far
+// larger than the helper's address space still answers.
+test("picture finds its row past an oversized archive line without buffering the archive", t => {
+ const temp=fs.mkdtempSync(path.join(os.tmpdir(),"notification-picture-bound-"))
+ t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
+ const p=pictureStore(temp),copy=p.picture("100-1"),archive=path.join(p.store,"archive.jsonl")
+ const row=fs.readFileSync(archive),shown=p.revisions().get("100-1")
+ // 512 MiB of NUL bytes without a newline (sparse, so it takes no disk), then the row.
+ fs.truncateSync(archive,0);fs.truncateSync(archive,512*1024*1024);fs.appendFileSync(archive,Buffer.concat([Buffer.from("\n"),row]))
+ const [file,argv]=helper.command(["picture","100-1",shown])
+ const result=spawnSync("/usr/bin/bash",["-c",'ulimit -v 262144 && exec "$@"',"bash",file,...argv],
+  {env:{...process.env,HOME:temp,NC_STORE:p.store},encoding:"utf8",timeout:30000})
+ assert.equal(result.status,0,result.stderr+result.stdout)
+ const {revision,...reply}=JSON.parse(result.stdout)
+ assert.deepEqual(reply,{ok:true,file:copy,copy:true,edit:false});assert.equal(revision,shown)
+})
+
+// A row of exactly 1 MiB (without its newline) is read; one byte longer is
+// skipped, like any line past the bound.
+test("picture reads an archive row of exactly 1 MiB and skips a longer one", t => {
+ const temp=fs.mkdtempSync(path.join(os.tmpdir(),"notification-picture-row-"))
+ t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
+ const limit=1024*1024
+ for(const [name,length,found] of [["exact",limit,true],["longer",limit+1,false]]) {
+  const p=pictureStore(path.join(temp,name));p.picture("100-1",{body:""})
+  const archive=path.join(p.store,"archive.jsonl"),row=JSON.parse(fs.readFileSync(archive,"utf8"))
+  row.body="x".repeat(length-JSON.stringify(row).length)
+  fs.writeFileSync(archive,JSON.stringify(row)+"\n");assert.equal(fs.statSync(archive).size,length+1)
+  const result=helper.spawnSync(["picture","100-1",p.revisions().get("100-1")],{env:{...process.env,HOME:temp,NC_STORE:p.store},encoding:"utf8"})
+  assert.equal(result.status,0,result.stderr)
+  assert.equal(JSON.parse(result.stdout).file,found?p.copy("100-1"):"",name)
+ }
+})
+
+// The helper names the copy by its canonical path: a store path from the
+// environment with an empty component (XDG_STATE_HOME ending in "/") would
+// make the opener refuse it.
+test("the copy opens when XDG_STATE_HOME ends in a slash", t => {
+ const temp=fs.mkdtempSync(path.join(os.tmpdir(),"notification-picture-state-"))
+ t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
+ const state=path.join(temp,"state"),store=path.join(state,"omarchy-notification-center")
+ // Ingest names the preview from the same environment, so the row has `//`.
+ const p=pictureStore(temp,store,state+"//omarchy-notification-center/images")
+ p.picture("100-1",{file:path.join(temp,"gone.png"),fileDigest:p.sha("original picture")})
+ const env={...process.env,HOME:temp,XDG_STATE_HOME:state+"/"};delete env.NC_STORE
+ const shown=p.revisions().get("100-1"),result=helper.spawnSync(["picture","100-1",shown],{env,encoding:"utf8"})
+ assert.equal(result.status,0,result.stderr)
+ const copy=path.join(fs.realpathSync(p.images),"100-1-preview.png")
+ assert.equal(JSON.parse(result.stdout).file,copy)
+ const bin=path.join(temp,"bin"),marker=path.join(temp,"opened");fs.mkdirSync(bin)
+ for(const name of ["sleep","setsid","jq"]) fs.symlinkSync("/usr/bin/"+name,path.join(bin,name))
+ fs.writeFileSync(path.join(bin,"xdg-open"),'#!/bin/bash\nprintf "%s" "$1" > "$MARKER"\n',{mode:0o755})
+ const opened=spawnSync("/usr/bin/bash",[path.join(__dirname,"../bin/open-notification-image"),"view-image","100-1",shown],
+  {env:{...env,PATH:bin,MARKER:marker},encoding:"utf8",timeout:4000})
+ assert.equal(opened.status,0,opened.stderr);assert.equal(opened.stdout,"copy\n");assert.equal(fs.readFileSync(marker,"utf8"),copy)
+})
+
+// The test helper keeps the real home from the store helper, but not a
+// temporary home that lies inside it (TMPDIR under the home folder).
+test("the test helper keeps XDG dirs inside a temporary home within the real home", () => {
+ const real=os.homedir(),temporary=path.join(real,"tmp","notification-test-home")
+ const kept=helper.isolated({HOME:temporary,XDG_STATE_HOME:temporary+"/state/",XDG_CONFIG_HOME:path.join(real,".config")})
+ assert.equal(kept.HOME,temporary);assert.equal(kept.XDG_STATE_HOME,temporary+"/state/");assert.equal(kept.XDG_CONFIG_HOME,undefined)
+ const dropped=helper.isolated({HOME:real,XDG_STATE_HOME:path.join(real,".local/state")})
+ assert.notEqual(dropped.HOME,real);assert.equal(dropped.XDG_STATE_HOME,undefined)
+})
+
+// The opener's own check of the helper's reply, with a stand-in helper next
+// to a copy of the script: whatever the helper says, only an absolute,
+// plain picture name of a regular file opens.
+test("the opener refuses a reply it cannot open as named, checking bytes in the C locale without changing the viewer's locale", t => {
+ const temp=fs.mkdtempSync(path.join(os.tmpdir(),"notification-image-reply-"))
+ t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
+ const hosttype=spawnSync("/usr/bin/bash",["-c","printf %s \"$HOSTTYPE\""],{encoding:"utf8"}).stdout
+ const plugin=path.join(temp,"plugin/bin"),opener=path.join(plugin,"open-notification-image")
+ fs.mkdirSync(path.join(plugin,hosttype),{recursive:true})
+ fs.copyFileSync(path.join(__dirname,"../bin/open-notification-image"),opener)
+ fs.writeFileSync(path.join(plugin,hosttype,"foamy-notification-center-helper"),'#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\n[[ $# -eq 3 && $1 == picture && $2 == 100-1 && $3 == '+SHOWN+' ]] || exit 9\nif [[ -n ${REPLY_FILE:-} ]]; then /usr/bin/cat "$REPLY_FILE"; else printf "%s\\n" "$REPLY_JSON"; fi\nexit "${HELPER_EXIT:-0}"\n',{mode:0o755})
+ const files=path.join(temp,"files");fs.mkdirSync(path.join(files,"sub"),{recursive:true})
+ const picture=name=>{ const file=path.join(files,name); fs.writeFileSync(file,"picture"); return file }
+ const plain=picture("plain.png"),upper=picture("UPPER.GIF"),c1=picture("next\u0085line.png"),tab=picture("tab\tname.png")
+ picture("notes.txt");fs.symlinkSync(plain,path.join(files,"link.png"));fs.mkdirSync(path.join(files,"folder.png"))
+ const bin=path.join(temp,"bin"),marker=path.join(temp,"opened"),calls=path.join(temp,"calls");fs.mkdirSync(bin)
+ for(const name of ["sleep","setsid","jq"]) fs.symlinkSync("/usr/bin/"+name,path.join(bin,name))
+ for(const program of ["omasnap","xdg-open"]) fs.writeFileSync(path.join(bin,program),`#!/bin/bash\nprintf "%s\\n%s\\n%s" ${program} "$1" "\${LC_ALL:-}" > "$MARKER"\n`,{mode:0o755})
+ const revision="0123456789abcdef".repeat(4)
+ // `stdout` keeps what the last run printed; `options` adds to spawnSync's.
+ let stdout=""
+ const run=(reply,extra={},key="100-1",options={})=>{
+  fs.rmSync(marker,{force:true})
+  const result=spawnSync("/usr/bin/bash",[opener,"edit-screenshot",key,SHOWN],{env:{...process.env,HOME:temp,PATH:bin,MARKER:marker,CALLS:calls,LC_ALL:"C",
+   REPLY_JSON:typeof reply==="string"?reply:JSON.stringify({ok:true,copy:false,edit:true,revision,...reply}),...extra},encoding:"utf8",timeout:4000,...options})
+  stdout=result.stdout
+  return [result.status,fs.existsSync(marker)?fs.readFileSync(marker,"utf8"):"nothing"]
+ }
+ assert.deepEqual(run({file:plain}),[0,`omasnap\n${plain}\nC`])
+ // A copy never goes to an editor, even if the reply allowed it.
+ assert.deepEqual(run({file:plain,copy:true}),[0,`xdg-open\n${plain}\nC`])
+ for(const file of ["relative.png",path.join(files,"notes.txt"),path.join(files,"sub")+"/../plain.png",
+  files+"/./plain.png",path.join(files,"link.png"),path.join(files,"folder.png"),
+  // An empty component: Qt reads `//dir/…` as a host and `///…` as no file.
+  "/"+plain,"//"+plain,files+"//plain.png",files+"/sub//../plain.png"]) {
+  assert.deepEqual(run({file}),[2,"nothing"],JSON.stringify(file))
+ }
+ // A name that leads elsewhere in each process (/proc/self/cwd, /dev/fd/N),
+ // here to this very file.
+ assert.deepEqual(run({file:"/proc/self/cwd/plain.png"},{},"100-1",{cwd:files}),[2,"nothing"])
+ const directory=fs.openSync(files,"r")
+ try { assert.deepEqual(run({file:"/dev/fd/3/plain.png"},{},"100-1",{stdio:["ignore","pipe","pipe",directory]}),[2,"nothing"]) }
+ finally { fs.closeSync(directory) }
+ // A file the opener may not read.
+ const unreadable=picture("unreadable.png");fs.chmodSync(unreadable,0)
+ assert.deepEqual(run({file:unreadable}),[2,"nothing"])
+ for(const file of ["",path.join(files,"missing.png")]) assert.deepEqual(run({file},{},"100-1"),[4,"nothing"],file)
+ // Opening nothing, it names the row version the helper answered for, for
+ // the app focus that follows; without a row, none.
+ assert.deepEqual(run({file:"relative.png"}),[2,"nothing"]);assert.equal(stdout,`revision ${revision}\n`)
+ assert.deepEqual(run({file:""}),[4,"nothing"]);assert.equal(stdout,`revision ${revision}\n`)
+ assert.deepEqual(run({file:"",revision:""}),[4,"nothing"]);assert.equal(stdout,"")
+ assert.deepEqual(run({file:plain}),[0,`omasnap\n${plain}\nC`]);assert.equal(stdout,`original ${revision}\n`)
+ assert.deepEqual(run({file:plain,copy:true}),[0,`xdg-open\n${plain}\nC`]);assert.equal(stdout,"copy\n")
+ // Another revision than the one the panel showed: the row changed since,
+ // and nothing opens (a file with it is a broken reply).
+ const other="f".repeat(64)
+ assert.deepEqual(run({file:"",revision:other}),[5,"nothing"]);assert.equal(stdout,"")
+ for(const copy of [false,true]) assert.deepEqual(run({file:plain,copy,revision:other}),[1,"nothing"])
+ // The /proc and /dev rule is for originals: a copy is the helper's own file
+ // in its store, wherever that is.
+ const shm=fs.mkdtempSync("/dev/shm/notification-image-");t.after(()=>fs.rmSync(shm,{recursive:true,force:true}))
+ const shmCopy=path.join(shm,"100-1-preview.png");fs.writeFileSync(shmCopy,"picture")
+ assert.deepEqual(run({file:shmCopy,copy:true}),[0,`xdg-open\n${shmCopy}\nC`])
+ assert.deepEqual(run({file:shmCopy}),[2,"nothing"])
+ // Only one object of the documented shape, whose path has no control
+ // character (the substitution must not drop NUL or a trailing newline).
+ const valid={ok:true,file:plain,copy:false,edit:true,revision}
+ const json=reply=>JSON.stringify(reply)
+ const without=name=>{ const rest={...valid}; delete rest[name]; return json(rest) }
+ for(const reply of ["not JSON","",json({ok:false,error:"x"}),json({ok:true,file:3}),json(valid)+json(valid),json([valid]),"null",
+  without("copy"),without("edit"),without("revision"),without("ok"),json({...valid,ok:"true"}),json({...valid,copy:"false"}),json({...valid,copy:0}),
+  json({...valid,edit:"true"}),json({...valid,revision:revision.toUpperCase()}),json({...valid,revision:""}),json({...valid,file:"",revision:"x"}),
+  json({...valid,file:plain+"\n"}),json({...valid,file:files+"/plain\u0000.png"}),json({...valid,file:"\n"}),json({...valid,file:tab}),json({...valid,file:c1}),
+  json({...valid,file:plain+"\u007f"}),json({...valid,revision:revision+"\n"}),json({...valid,file:"",revision:revision+"\n"})]) {
+  assert.deepEqual(run(reply),[1,"nothing"],reply)
+ }
+ // jq reads the reply as bytes: a raw NUL (which a shell variable drops),
+ // or bytes that are not UTF-8 (which jq reads as U+FFFD), never open.
+ fs.writeFileSync(path.join(files,"pl\ufffdain.png"),"picture")
+ const replyFile=path.join(temp,"reply")
+ const rawReply=(...parts)=>Buffer.concat(parts.map(part=>Buffer.from(part)))
+ const rest=`","copy":false,"edit":true,"revision":"${revision}"}`
+ for(const raw of [rawReply(`{"ok":true,"file":"${files}/plain`,[0],`.png${rest}`),rawReply(json(valid),[0]),
+  rawReply(`{"ok":true,"file":"${files}/pl`,[0xff],`ain.png${rest}`)]) {
+  fs.writeFileSync(replyFile,raw)
+  assert.deepEqual(run("",{REPLY_FILE:replyFile}),[1,"nothing"],JSON.stringify(raw.toString("latin1")))
+ }
+ // The stand-in helper does print a raw reply as given.
+ fs.writeFileSync(replyFile,json(valid))
+ assert.deepEqual(run("",{REPLY_FILE:replyFile}),[0,`omasnap\n${plain}\nC`])
+ // A helper that fails is a failure, whatever it printed.
+ assert.deepEqual(run(json(valid),{HELPER_EXIT:"3"}),[1,"nothing"])
+ // Under a Turkish locale `I` lowercases to a dotless ı: the check still
+ // reads ".GIF" as a picture, and the viewer keeps the caller's locale.
+ const locales=path.join(temp,"locales");fs.mkdirSync(locales)
+ const made=spawnSync("localedef",["-i","tr_TR","-f","UTF-8",path.join(locales,"tr_TR.UTF-8")],{encoding:"utf8"})
+ assert.ok(fs.existsSync(path.join(locales,"tr_TR.UTF-8")),`localedef could not make tr_TR.UTF-8: ${made.stderr}`)
+ const turkish={LOCPATH:locales,LC_ALL:"tr_TR.UTF-8"}
+ assert.equal(spawnSync("/usr/bin/bash",["-c","x=I; printf %s \"${x,,}\""],{env:{...process.env,...turkish},encoding:"utf8"}).stdout,"ı")
+ assert.deepEqual(run({file:upper},turkish),[0,`omasnap\n${upper}\ntr_TR.UTF-8`])
+ assert.deepEqual(run({file:c1},turkish),[1,"nothing"])
+ // A key or intent that is not ASCII is refused before the helper runs, also
+ // where the locale's ranges ([A-Za-z], [0-9]) take in é, ı or Arabic digits.
+ fs.rmSync(calls,{force:true})
+ spawnSync("localedef",["-i","en_US","-f","UTF-8",path.join(locales,"en_US.UTF-8")],{encoding:"utf8"})
+ const english={LOCPATH:locales,LC_ALL:"en_US.UTF-8"}
+ assert.equal(spawnSync("/usr/bin/bash",["-c",'[[ é =~ ^[A-Za-z]$ && ١ =~ ^[0-9]$ ]]'],{env:{...process.env,...english}}).status,0,
+  "en_US.UTF-8 ranges no longer take in é and ١: this check would pass without the C locale")
+ for(const key of ["stock-é","stock-ı","١-٢","stock-\u0085"]) {
+  for(const locale of [english,turkish]) assert.deepEqual(run({file:plain},locale,key),[2,"nothing"],key)
+ }
+ assert.equal(fs.existsSync(calls),false,"the helper ran for a key that is not ASCII")
+})
+
+// Opening the copy must not delete it: the real opener's reply goes through
+// Service.qml's flow, whose removal is the helper's real `opened`, then the
+// panel's own `remove` bookkeeping.
+test("a click that opens the archived copy keeps the row and its copy; one that opens the original, or focuses the app in place of a missing copy, removes that row version only", t => {
+ const temp=fs.mkdtempSync(path.join(os.tmpdir(),"notification-image-keep-"))
+ t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
+ const p=pictureStore(temp),original=path.join(temp,"shot.png")
+ fs.writeFileSync(original,"original picture")
+ const changedCopy=p.picture("100-1",{file:original,fileDigest:p.sha("changed since")})
+ const unchangedCopy=p.picture("100-2",{file:original,fileDigest:p.sha("original picture"),fileAction:""})
+ // A row whose copy is gone: the opener opens nothing (exit 4) and the app is focused.
+ fs.rmSync(p.picture("100-3",{file:original,fileDigest:p.sha("original picture")}))
+ const bin=path.join(temp,"bin");fs.mkdirSync(bin)
+ for(const name of ["timeout","bash","sleep","setsid","jq"]) fs.symlinkSync("/usr/bin/"+name,path.join(bin,name))
+ fs.writeFileSync(path.join(bin,"xdg-open"),"#!/bin/bash\nexit 0\n",{mode:0o755});fs.writeFileSync(path.join(bin,"omasnap"),"#!/bin/bash\nexit 0\n",{mode:0o755})
+ const env={...process.env,HOME:temp,NC_STORE:p.store}
+ const keys=()=>{ const r=helper.spawnSync(["list"],{env,encoding:"utf8"}); assert.equal(r.status,0,r.stderr); return JSON.parse(r.stdout).map(row=>row.key).sort() }
+ const rows=new Map(JSON.parse(helper.spawnSync(["list"],{env,encoding:"utf8"}).stdout).map(row=>[row.key,row]))
+ const run=command=>spawnSync(command[0],command.slice(1),{env:{...env,PATH:bin},encoding:"utf8",timeout:8000})
+ // `meanwhile` runs before the center reads the last reply: the opener's,
+ // or the app focus's that follows an opener which opened nothing; `before`
+ // between the click and the opener.
+ function click(key,meanwhile=()=>{},before=()=>{}) {
+  const state=focusService()
+  state.pluginDir=path.resolve(__dirname,"..")
+  state.storeCommand=args=>{ const [file,argv]=helper.command(args); return [file,...argv] }
+  // Only the center's own `remove` writes here; a removal `opened` confirmed needs none.
+  state.removeCalls=0
+  state.remove=key=>{ state.removeCalls++; const r=helper.spawnSync(["remove",key],{env,encoding:"utf8"}); assert.equal(r.status,0,r.stderr); state.removed.push(key) }
+  state.focusNotification(rows.get(key))
+  state.focusProc.running=false; state.finishFocus(0,0,"unavailable")
+  before()
+  const result=run(Array.from(state.focusProc.command))
+  assert.ok([0,4,5].includes(result.status),result.stderr)
+  if(result.status===0) meanwhile()
+  state.focusProc.running=false; state.finishFocus(result.status,0,result.stdout)
+  if(result.status===4) {
+   // The app focus runs a stub here: it succeeded.
+   assert.equal(state.focusProc.command[4],state.pluginDir+"/bin/focus-notification-app")
+   meanwhile()
+   state.focusProc.running=false; state.finishFocus(0,0,"")
+  }
+  assert.equal(state.completed,result.status===5?0:1,key);assert.equal(state.focusError,"",key)
+  if(state.openedProc.running) {
+   const opened=run(Array.from(state.openedProc.command))
+   state.openedProc.running=false; state.finishOpened(opened.status,0,opened.stdout)
+  }
+  assert.equal(state.removeCalls,0,key)
+  return state
+ }
+ click("100-1")
+ assert.ok(fs.existsSync(changedCopy),"opening the copy deleted it");assert.deepEqual(keys(),["100-1","100-2","100-3"])
+ // The sender replaced the notification under the same key while its
+ // original was opening: the newer row and its copy stay.
+ const archive=path.join(p.store,"archive.jsonl")
+ let replacements=0
+ const replace=key=>()=>{ const body=`a newer notification ${++replacements}`
+  fs.writeFileSync(archive,fs.readFileSync(archive,"utf8").split("\n").filter(Boolean)
+   .map(line=>{ const row=JSON.parse(line); return JSON.stringify(row.key===key?{...row,body}:row) }).join("\n")+"\n") }
+ const newer=key=>{
+  const row=JSON.parse(helper.spawnSync(["list"],{env,encoding:"utf8"}).stdout).find(row=>row.key===key)
+  assert.equal(row.body,`a newer notification ${replacements}`,key);rows.set(key,row)
+ }
+ // Replaced between the click and the helper's read: the helper answers for
+ // the row shown only, so nothing opens or goes, and the panel reloads.
+ const focused=focusService()
+ focused.focusNotification(rows.get("100-2"),false)
+ replace("100-2")()
+ focused.focusProc.running=false
+ focused.finishFocus(0,0,"")
+ assert.deepEqual(Array.from(focused.openedProc.command),["helper","opened","100-2",rows.get("100-2").revision])
+ const opened=helper.spawnSync(Array.from(focused.openedProc.command).slice(1),{env,encoding:"utf8"})
+ assert.equal(opened.status,0,opened.stderr)
+ assert.equal(JSON.parse(opened.stdout).removed,false)
+ assert.deepEqual(Array.from(focused.removed),[])
+ newer("100-2")
+ const early=click("100-2",()=>{},replace("100-2"))
+ assert.equal(early.loads,1);assert.equal(early.removed.length,0);assert.equal(early.openedProc.running,false)
+ assert.equal(early.focusProc.command[4],path.resolve(__dirname,"..")+"/bin/open-notification-image","no app focus ran")
+ assert.ok(fs.existsSync(unchangedCopy));assert.deepEqual(keys(),["100-1","100-2","100-3"]);newer("100-2")
+ const replaced=click("100-2",replace("100-2"))
+ assert.equal(replaced.removed.length,0);assert.ok(fs.existsSync(unchangedCopy),"the newer row's copy was deleted")
+ assert.deepEqual(keys(),["100-1","100-2","100-3"]);newer("100-2")
+ // Opened again, unchanged: that version goes.
+ assert.deepEqual(Array.from(click("100-2").removed),["100-2"])
+ assert.equal(fs.existsSync(unchangedCopy),false);assert.deepEqual(keys(),["100-1","100-3"])
+ // The same for the app focus in place of a missing copy.
+ assert.equal(click("100-3",replace("100-3")).removed.length,0)
+ assert.deepEqual(keys(),["100-1","100-3"]);newer("100-3")
+ assert.deepEqual(Array.from(click("100-3").removed),["100-3"]);assert.deepEqual(keys(),["100-1"])
+})
+
+// The rewrite of the archive commits the removal: an image copy that cannot
+// be deleted afterwards is reported on its own, and the panel drops the row.
+test("opened reports a removed row although its image copy could not be deleted", t => {
+ const temp=fs.mkdtempSync(path.join(os.tmpdir(),"notification-opened-cleanup-"))
+ t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
+ const p=pictureStore(temp),copy=p.picture("100-1"),shown=p.revisions().get("100-1")
+ // A name the cleanup removes is a directory that is not empty, so unlink fails.
+ const blocked=path.join(p.images,"100-1-image");fs.mkdirSync(blocked);fs.writeFileSync(path.join(blocked,"x"),"x")
+ const result=helper.spawnSync(["opened","100-1",shown],{env:{...process.env,HOME:temp,NC_STORE:p.store},encoding:"utf8"})
+ assert.equal(result.status,0,result.stdout+result.stderr)
+ assert.deepEqual(JSON.parse(result.stdout),{ok:true,removed:true,cleaned:false})
+ assert.deepEqual(p.revisions(),new Map());assert.equal(fs.existsSync(copy),false);assert.ok(fs.existsSync(blocked))
+ const state=openedService()
+ state.entries=[{key:"100-1"}];state.removeOpened("100-1",shown);state.finish(0,result.stdout)
+ assert.deepEqual(Array.from(state.entries),[]);assert.deepEqual(state.released,["100-1"]);assert.equal(state.removalError,"")
+ assert.ok(state.warnings.some(line=>line.includes("could not be deleted")),state.warnings.join("\n"))
+})
+
+// `opened` tombstones the key as `remove` does: a later sync does not bring
+// back a newer notification under that key, so no second `remove` is needed.
+test("a row that opened removed stays out after its source changes", t => {
+ const f=fixture(t),stamp=Date.now(),key=`${stamp}-1`,file=path.join(f.source,"history",`${key}.json`)
+ fs.writeFileSync(file,JSON.stringify({timestamp:stamp,app:"Chat",summary:"First"}))
+ f.run("sync");assert.deepEqual(f.run("list").map(row=>row.key),[key])
+ const call=args=>{ const r=helper.spawnSync(args,{env:f.env,encoding:"utf8"}); assert.equal(r.status,0,r.stderr); return JSON.parse(r.stdout) }
+ // A row without a picture still has its revision, the one the panel shows.
+ const revision=f.run("list")[0].revision;assert.match(revision,/^[0-9a-f]{64}$/)
+ assert.equal(call(["picture",key,revision]).revision,revision)
+ assert.deepEqual(call(["opened",key,revision]),{ok:true,removed:true,cleaned:true})
+ assert.deepEqual(f.run("list"),[])
+ fs.writeFileSync(file,JSON.stringify({timestamp:stamp,app:"Chat",summary:"Second"}))
+ f.run("sync");assert.deepEqual(f.run("list"),[])
+})
+
 test('Omasnap screenshot vectors become a fixed intent and opener falls back in order',t=>{
  const f=fixture(t),stamp=Date.now(),file=path.join(f.temp,'shot with spaces.png')
  fs.writeFileSync(file,'fixture')
@@ -350,12 +1111,16 @@ test('Omasnap screenshot vectors become a fixed intent and opener falls back in 
   fs.writeFileSync(path.join(f.source,`${stamp}-${i}.json`),JSON.stringify({timestamp:stamp,app:'omarchy-action',summary:'Screenshot',body:'Edit',execArgv:JSON.stringify(argv)}))
  }
  f.run('sync');assert.equal(f.run('list').filter(row=>row.fileAction==='edit-screenshot').length,2)
+ // An unchanged original whose preview was accepted goes to the editor.
+ const p=pictureStore(f.temp)
+ p.picture(`${stamp}-0`,{file,fileDigest:p.sha('fixture')})
+ const shown=p.revisions().get(`${stamp}-0`)
  const bin=path.join(f.temp,'bin');fs.mkdirSync(bin)
- for(const name of ['jq','sleep','setsid']) fs.symlinkSync('/usr/bin/'+name,path.join(bin,name))
+ for(const name of ['sleep','setsid','jq']) fs.symlinkSync('/usr/bin/'+name,path.join(bin,name))
  for(const name of ['omasnap','tensaku-edit','xdg-open']) fs.writeFileSync(path.join(bin,name),'#!/bin/bash\nprintf "%s" "'+name+'" > "$MARKER"\n',{mode:0o755})
  const marker=path.join(f.temp,'marker'),helper=path.join(__dirname,'../bin/open-notification-image')
  for(const name of ['omasnap','tensaku-edit','xdg-open']) {
-  const r=spawnSync('/usr/bin/bash',[helper,'edit-screenshot',file],{env:{...process.env,PATH:bin,MARKER:marker},encoding:'utf8'})
+  const r=spawnSync('/usr/bin/bash',[helper,'edit-screenshot',`${stamp}-0`,shown],{env:{...process.env,HOME:f.temp,PATH:bin,MARKER:marker,NC_STORE:p.store},encoding:'utf8'})
   assert.equal(r.status,0,r.stderr);assert.equal(fs.readFileSync(marker,'utf8'),name);fs.unlinkSync(path.join(bin,name))
  }
 })

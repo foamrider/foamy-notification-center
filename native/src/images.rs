@@ -27,6 +27,8 @@ pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 const READ_DEADLINE: Duration = Duration::from_secs(5);
 const MIME_DEADLINE: Duration = Duration::from_secs(2);
 const CONVERT_DEADLINE: Duration = Duration::from_secs(5);
+/// Rereading an original for a click; the opener runs under a 5 s timeout.
+const CHECK_DEADLINE: Duration = Duration::from_secs(2);
 /// `ulimit -v 524288` (KiB) and `ulimit -f 10240` (KiB).
 const ADDRESS_SPACE: u64 = 524_288 * 1024;
 const FILE_SIZE: u64 = 10_240 * 1024;
@@ -44,19 +46,34 @@ fn regular(path: &str) -> bool {
 }
 
 /// Reads at most `limit` bytes of a regular file (symlinks followed, as
-/// `head` did; FIFOs and devices refused instead of blocking), within the
-/// deadline. A read that does not finish in time is abandoned.
-fn read_sender(path: &str, limit: u64) -> Option<Vec<u8>> {
+/// `head` did, unless `flags` holds NOFOLLOW; FIFOs and devices refused
+/// instead of blocking), within the deadline. A read that does not finish in
+/// time is abandoned.
+fn read_sender(path: &str, limit: u64, flags: OFlags, deadline: Duration) -> Option<Vec<u8>> {
+    read_regular_file(path, limit, flags, deadline, false)
+}
+
+/// [`read_sender`]; with `one_link`, a file with more than one hard link is
+/// refused too.
+fn read_regular_file(
+    path: &str,
+    limit: u64,
+    flags: OFlags,
+    deadline: Duration,
+    one_link: bool,
+) -> Option<Vec<u8>> {
     let (send, receive) = mpsc::channel();
     let path = path.to_string();
     thread::spawn(move || {
         let read = || -> std::io::Result<Vec<u8>> {
             let file = OpenOptions::new()
                 .read(true)
-                .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
+                .custom_flags((flags | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
                 .open(&path)?;
             let stat = rustix::fs::fstat(&file)?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+                || (one_link && stat.st_nlink != 1)
+            {
                 return Err(std::io::ErrorKind::InvalidInput.into());
             }
             let mut data = Vec::new();
@@ -65,7 +82,22 @@ fn read_sender(path: &str, limit: u64) -> Option<Vec<u8>> {
         };
         let _ = send.send(read());
     });
-    receive.recv_timeout(READ_DEADLINE).ok()?.ok()
+    receive.recv_timeout(deadline).ok()?.ok()
+}
+
+/// The SHA-256 of an original picture as a click finds it: a regular file
+/// that is not a symbolic link and has no other hard link (which could name
+/// an archived copy outside the store), within the size bound ingest reads.
+pub fn original_digest(path: &str) -> Option<String> {
+    read_regular_file(
+        path,
+        MAX_IMAGE_BYTES + 1,
+        OFlags::NOFOLLOW,
+        CHECK_DEADLINE,
+        true,
+    )
+    .filter(|data| data.len() as u64 <= MAX_IMAGE_BYTES)
+    .map(|data| text::sha256_hex(&data))
 }
 
 fn write_private(path: &str, data: &[u8]) -> std::io::Result<()> {
@@ -172,16 +204,26 @@ impl Images<'_> {
     /// (with a note on standard error when the file exists but cannot be
     /// used).
     pub fn copy(&self, source: &str, key: &str, slot: &str) -> String {
+        self.accept(source, key, slot).0
+    }
+
+    /// [`Images::copy`], with the SHA-256 of exactly the sender bytes it
+    /// read and converted; both "" when the image is not accepted.
+    pub fn accept(&self, source: &str, key: &str, slot: &str) -> (String, String) {
         let source = text::sender_path(source);
         if !regular(&source) {
-            return String::new();
+            return (String::new(), String::new());
         }
         let dest = format!("{}/{key}-{slot}.png", self.dir);
         let temp = format!("{dest}.tmp");
         let resized = format!("{dest}.resized");
-        let copied = read_sender(&source, MAX_IMAGE_BYTES + 1)
+        let mut digest = String::new();
+        let copied = read_sender(&source, MAX_IMAGE_BYTES + 1, OFlags::empty(), READ_DEADLINE)
             .filter(|data| data.len() as u64 <= MAX_IMAGE_BYTES)
-            .is_some_and(|data| write_private(&temp, &data).is_ok());
+            .is_some_and(|data| {
+                digest = text::sha256_hex(&data);
+                write_private(&temp, &data).is_ok()
+            });
         if copied {
             let mime = Bounded::new("file")
                 .args(["-bL", "--mime-type", "--", &temp])
@@ -206,7 +248,7 @@ impl Images<'_> {
                 && fs::rename(&resized, &dest).is_ok()
             {
                 let _ = fs::remove_file(&temp);
-                return format!("file://{dest}");
+                return (format!("file://{dest}"), digest);
             }
         }
         eprintln!(
@@ -214,7 +256,7 @@ impl Images<'_> {
         );
         let _ = fs::remove_file(&temp);
         let _ = fs::remove_file(&resized);
-        String::new()
+        (String::new(), String::new())
     }
 
     /// `archive_image`: sender files are normalized; only plain theme names

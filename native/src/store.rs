@@ -4,7 +4,7 @@
 //! skipped (`fromjson?`).
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,6 +41,41 @@ pub const DAY_MS: i128 = 86_400_000;
 pub const REQUEST_LOCK_WAIT: Duration = Duration::from_secs(40);
 /// The error a request answers when [`REQUEST_LOCK_WAIT`] ran out.
 pub const BUSY: &str = "notification store is busy";
+
+/// What `picture KEY` allows a click to open: `file` ("" for nothing),
+/// whether an editor may get it, and whether it is the accepted copy.
+#[derive(Default)]
+pub struct Picture {
+    pub file: String,
+    pub edit: bool,
+    pub copy: bool,
+    /// [`row_revision`] of the row answered for ("" without one).
+    pub revision: String,
+}
+
+/// Which version of an archive row a click saw: the SHA-256 of the row as
+/// the archive writes it. Any update under the same key changes it.
+fn row_revision(row: &Value) -> String {
+    text::sha256_hex(json::jq(row).as_bytes())
+}
+
+/// A row as the panel gets it (`list`, `watch`): with `revision`, which the
+/// panel hands back with a click so that `picture` answers for that row
+/// version only. About 78 bytes more per row.
+fn with_revision(row: Value) -> Value {
+    let revision = row_revision(&row);
+    match row {
+        Value::Obj(mut object) => {
+            object.insert("revision", Value::Str(revision));
+            Value::Obj(object)
+        }
+        other => other,
+    }
+}
+
+/// Longest archive line `picture` reads (a row is at most a 128 KiB source
+/// plus its escaping and hashes); longer lines are skipped, not buffered.
+const MAX_PICTURE_ROW: u64 = 1024 * 1024;
 
 /// A millisecond stamp must round-trip exactly through the QML number.
 pub fn seen_stamp(bytes: &[u8]) -> Option<u64> {
@@ -290,10 +325,14 @@ impl Store {
         now_ms().saturating_sub(self.keep_days.saturating_mul(DAY_MS))
     }
 
-    /// An archived row as the watcher streams it (not for a plain `sync`).
+    /// An archived row as the watcher streams it (not for a plain `sync`),
+    /// with its revision as `list` gives it.
     pub fn entry(&self, line: &str) {
         if !self.quiet {
-            print_line(line);
+            match row(line.as_bytes()) {
+                Some(value) => print_line(&json::jq(&with_revision(value))),
+                None => print_line(line),
+            }
         }
     }
 
@@ -657,6 +696,17 @@ impl Store {
     /// One locked rewrite for any number of keys; tombstones with the
     /// archived timestamp (else the key's stamp, else 0); our image copies go.
     pub fn remove_keys(&mut self, keys: &[String]) -> Step {
+        if self.drop_keys(keys)? {
+            Ok(())
+        } else {
+            Err(Bad)
+        }
+    }
+
+    /// [`Store::remove_keys`], saying whether the image copies went too:
+    /// false when one could not be removed after the rows and tombstones
+    /// were written (the removal itself stands).
+    fn drop_keys(&mut self, keys: &[String]) -> Step<bool> {
         let data = read_file(&self.archive)?;
         let found = |value: &Value| -> json::Jq<bool> { indexed(keys, &value.field("key")?) };
         let (kept, failed) = per_line(&data, |row| match row {
@@ -682,12 +732,13 @@ impl Store {
         }
         self.add_tombstones(&stones)?;
         write_atomic(&self.archive, &joined(&kept))?;
+        let mut cleaned = true;
         for key in keys {
             for copy in self.image_copies(key) {
-                remove_quiet(&copy).map_err(|_| Bad)?;
+                cleaned &= remove_quiet(&copy).is_ok();
             }
         }
-        Ok(())
+        Ok(cleaned)
     }
 
     /// Clear, first step: raise the clear line to the cutoff (default now,
@@ -1107,9 +1158,11 @@ impl Store {
                 file_action.clear();
             }
             let mut preview = raw(&or_empty("preview"));
+            // Only a preview made here gets a digest: of the bytes it was made from.
+            let mut digest = String::new();
             if preview.is_empty() && !file_src.is_empty() && self.previews && text::valid_key(&key)
             {
-                preview = images.copy(&file_src, &key, "preview");
+                (preview, digest) = images.accept(&file_src, &key, "preview");
                 if !preview.is_empty() {
                     filled += 1;
                 }
@@ -1123,6 +1176,9 @@ impl Store {
                 object.insert("file", Value::Str(file_src.clone()));
                 object.insert("fileAction", Value::Str(file_action.clone()));
                 object.insert("preview", Value::Str(preview.clone()));
+                if !digest.is_empty() {
+                    object.insert("fileDigest", Value::Str(digest.clone()));
+                }
                 out.push(json::jq(&Value::Obj(object)));
             }
         }
@@ -1196,7 +1252,11 @@ impl Store {
             rows.push((n.f64(), value));
         }
         rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let page: Vec<Value> = rows.into_iter().take(limit).map(|(_, v)| v).collect();
+        let page: Vec<Value> = rows
+            .into_iter()
+            .take(limit)
+            .map(|(_, row)| with_revision(row))
+            .collect();
         Ok(json::jq(&Value::Arr(page)))
     }
 
@@ -1219,6 +1279,162 @@ impl Store {
             }
         }
         count.to_string()
+    }
+
+    /// `picture KEY REVISION`: the one file a click on the notification may
+    /// open, and whether it may go to an editor, for the row version the
+    /// panel showed only: a row changed since opens nothing, and the answer's
+    /// other revision says so. Nothing unless the row's accepted
+    /// copy (`images/KEY-preview.png`, the helper's own regular file) is
+    /// there. Then the sender's original only while its bytes are still the
+    /// ones that copy was made from (the row's `fileDigest`), read without
+    /// following a final symbolic link and within the ingest size bound,
+    /// named by the canonical path of the file hashed here (no name that a
+    /// viewer could resolve to another file: a link to `/proc/self/cwd` or
+    /// `/dev/fd/N`); editing only then. Else the copy, for viewing, named by its canonical
+    /// path (the store path from the environment may hold `//` or a link).
+    /// The revision of a row found comes with every answer, also with no
+    /// file. Read without the store lock (rows are replaced by atomic rename
+    /// or appended whole), one bounded row at a time.
+    pub fn picture(&self, key: &str, wanted: &str) -> Step<Picture> {
+        if !text::valid_key(key) {
+            return Ok(Picture::default());
+        }
+        let Some(found) = self.archived_row(key)? else {
+            return Ok(Picture::default());
+        };
+        let revision = row_revision(&found);
+        if revision != wanted {
+            return Ok(Picture {
+                revision,
+                ..Picture::default()
+            });
+        }
+        let string = |name: &str| match found.field(name) {
+            Ok(Value::Str(s)) => s,
+            _ => String::new(),
+        };
+        let copy = format!("{}/{key}-preview.png", self.images);
+        let own = fs::symlink_metadata(&copy).is_ok_and(|m| {
+            m.file_type().is_file()
+                && std::os::unix::fs::MetadataExt::uid(&m) == rustix::process::geteuid().as_raw()
+        }) && fs::File::open(&copy).is_ok();
+        let canonical = fs::canonicalize(&self.images)
+            .ok()
+            .and_then(|dir| dir.to_str().map(|dir| format!("{dir}/{key}-preview.png")));
+        let Some(canonical) =
+            canonical.filter(|_| own && string("preview") == format!("file://{copy}"))
+        else {
+            return Ok(Picture {
+                revision,
+                ..Picture::default()
+            });
+        };
+        let (file, digest) = (string("file"), string("fileDigest"));
+        // The sender's name is plain and its last part no link; the canonical
+        // path is plain too, and its bytes are the ones accepted.
+        let real = fs::symlink_metadata(&file)
+            .is_ok_and(|m| m.file_type().is_file())
+            .then(|| fs::canonicalize(&file).ok())
+            .flatten()
+            .and_then(|real| real.into_os_string().into_string().ok());
+        if digest.len() == 64
+            && self.plain_original(&file)
+            && let Some(real) = real.filter(|real| self.plain_original(real))
+            && crate::images::original_digest(&real).is_some_and(|found| found == digest)
+        {
+            let edit = string("fileAction") == "edit-screenshot";
+            return Ok(Picture {
+                file: real,
+                edit,
+                copy: false,
+                revision,
+            });
+        }
+        Ok(Picture {
+            file: canonical,
+            edit: false,
+            copy: true,
+            revision,
+        })
+    }
+
+    /// `opened KEY REVISION`: a click opened KEY's original, so the row goes,
+    /// as `remove` takes it, but only while it is still the version
+    /// `picture` answered for: an update that arrived in between stays.
+    /// Called under the store lock. Says whether it removed the row, and
+    /// whether its image copies went too (a copy left behind does not undo
+    /// the committed removal).
+    pub fn remove_opened(&mut self, key: &str, revision: &str) -> Step<(bool, bool)> {
+        match self.archived_row(key)? {
+            Some(row) if row_revision(&row) == revision => {
+                Ok((true, self.drop_keys(&[key.to_string()])?))
+            }
+            _ => Ok((false, true)),
+        }
+    }
+
+    /// An original a viewer or editor opens exactly as named: absolute, a
+    /// picture name without control characters (C1 too) or U+FFFD (which
+    /// the opener refuses: it is what jq reads from bytes that are not
+    /// UTF-8), no `.` or `..`
+    /// component (viewers collapse `link/..` by name, the kernel through the
+    /// link) and no empty one (Qt reads `//host/…` as a host and `///…` as
+    /// no file), outside this store, whose copies an editor must not change,
+    /// and not through `/proc` or `/dev` (`/proc/self/cwd/…`, `/dev/fd/…`
+    /// name another file in each process), also by a link to them: no
+    /// leading part of the path resolves into either.
+    fn plain_original(&self, file: &str) -> bool {
+        let process_relative = |path: &Path| path.starts_with("/proc") || path.starts_with("/dev");
+        file.starts_with('/')
+            && !file
+                .chars()
+                .any(|c| c.is_control() || c == char::REPLACEMENT_CHARACTER)
+            && !file[1..]
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+            && text::preview_path(file)
+            && !Path::new(file).ancestors().any(|part| {
+                process_relative(part)
+                    || fs::canonicalize(part).is_ok_and(|real| process_relative(&real))
+            })
+            && fs::canonicalize(&self.dir).is_ok_and(|store| {
+                fs::canonicalize(file).is_ok_and(|real| !real.starts_with(store))
+            })
+    }
+
+    /// The first archive row whose key is `key`, read one line at a time;
+    /// a line longer than [`MAX_PICTURE_ROW`] is skipped.
+    fn archived_row(&self, key: &str) -> Step<Option<Value>> {
+        let file = match fs::File::open(&self.archive) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Bad),
+        };
+        let mut reader = io::BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = io::Read::take(&mut reader, MAX_PICTURE_ROW + 1)
+                .read_until(b'\n', &mut line)
+                .map_err(|_| Bad)?;
+            if read == 0 {
+                return Ok(None);
+            }
+            if line.last() != Some(&b'\n') && read as u64 > MAX_PICTURE_ROW {
+                reader.skip_until(b'\n').map_err(|_| Bad)?;
+                continue;
+            }
+            let text = line.strip_suffix(b"\n").unwrap_or(&line);
+            if !text.windows(key.len()).any(|w| w == key.as_bytes()) {
+                continue;
+            }
+            if let Some(value) = row(text)
+                && value.field("key").ok() == Some(Value::str(key))
+            {
+                return Ok(Some(value));
+            }
+        }
     }
 
     /// Only an absent stamp means the center has never been opened.
