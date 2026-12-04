@@ -373,6 +373,8 @@ ShellRoot {
         fills.push(button.background.color)
         check(fills.some(function(fill) { return FoamyPalette.contrastRatio(Commons.Color.urgent, fill) < 4.5 }),
               "the theme's urgent colour already reads on every fill; the check proves nothing")
+        // An expanded row can be present before its Canvas runs onPaint.
+        waitUntil(function() { return found.every(function(frame) { return !!frame.context }) }, "the three frames have painted")
         found.forEach(function(frame) {
           // What the frame painted, halfway down its leading edge (QtTest's
           // grabImage cannot grab the panel's own popup window).

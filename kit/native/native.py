@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# foamy-kit 0.17.2 35e99a5c3fac1c4f170bdda15a0a6edc6a0cd4c6f1d180e7caf880f426cfe903 — do not edit; change foamy-kit and run sync
+# foamy-kit 0.17.3 35e99a5c3fac1c4f170bdda15a0a6edc6a0cd4c6f1d180e7caf880f426cfe903 — do not edit; change foamy-kit and run sync
 """Build and verify a foamy plugin's native helper, from the plugin alone.
 
 foamy-kit's FoamyNative component copies this file into every plugin that

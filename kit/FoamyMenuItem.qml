@@ -1,4 +1,4 @@
-// foamy-kit 0.17.2 3761a1732fc11bad464a0babf455a205aae1f6dc337d88c80f1d58d571ab3e79 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.17.3 3761a1732fc11bad464a0babf455a205aae1f6dc337d88c80f1d58d571ab3e79 — do not edit; change foamy-kit and run sync
 import QtQuick
 
 // One entry of a FoamyMenu (and of FoamyHeader/FoamyHeroBand `menuItems`).

@@ -1,4 +1,4 @@
-# foamy-kit 0.17.2 03a078fa4506da58c930d014ac3a0b5a33651804537502ef2211d6c1f02b2017 — do not edit; change foamy-kit and run sync
+# foamy-kit 0.17.3 03a078fa4506da58c930d014ac3a0b5a33651804537502ef2211d6c1f02b2017 — do not edit; change foamy-kit and run sync
 # Shared library of the foamy plugin helpers; see src/lib.rs. Vendored into
 # plugins as kit/rust/foamy-helper and used by path. The version only changes
 # with the public API (a plugin then runs `cargo update -p foamy-helper`), so
