@@ -72,7 +72,7 @@ function focusService() {
     remove(key) { state.removed.push(key) }, focusCompleted() { state.completed++ },
     // The removal after the opener: `opened` runs on openedProc, and a
     // confirmed removal is recorded in `removed` too.
-    loads: 0, load() { state.loads++ }, focusRevision: null, openedQueue: [], openedProc: {running: false, key: ""}, helperUnavailable: false, removalError: "",
+    loads: 0, load() { state.loads++ }, focusRevision: "", activeRemovalKeys: [], pendingRemovalKeys: [], openedQueue: [], openedProc: {running: false, key: ""}, helperUnavailable: false, removalError: "",
     FoamyNative: loadJs("kit/FoamyNative.js"), storeUnavailable() { return false }, removedByHelper(key) { state.removed.push(key) },
     storeCommand(args) { return ["helper"].concat(args) }})
   state.root = state

@@ -326,7 +326,7 @@ Item {
         return
       var result = ok ? String(output || "").trim() : ""
       // "missing": already gone, which is what the user asked for.
-      if (result !== "ok" && result !== "missing")
+      if (result !== "ok" && result !== "missing" && result !== "pending")
         root.approvalsError = "Couldn't remove the command. Try again."
       root.refreshApprovedCommands()
     })
@@ -372,10 +372,8 @@ Item {
   // was replaced since counts for nothing.
   property int focusGeneration: 0
   property bool openingFile: false
-  // After the opener opened nothing (exits 2 and 4), the row version it
-  // answered for: the app focus that follows removes only that version. null
-  // when no opener ran; "" when the opener named none, and the row stays.
-  property var focusRevision: null
+  // A successful focus may dismiss only the version the user clicked.
+  property string focusRevision: ""
   signal focusCompleted
 
   function runFocusCommand(argv) {
@@ -390,7 +388,7 @@ Item {
     focusError = ""
     focusEntry = row
     openingFile = false
-    focusRevision = null
+    focusRevision = typeof row.revision === "string" && /^[0-9a-f]{64}$/.test(row.revision) ? row.revision : ""
     if (useDefault === false) {
       focusSendingApp()
       return
@@ -490,9 +488,7 @@ Item {
       if (openingFile) {
         if (opened)
           removeOpened(focusEntry.key, opened[1])
-      } else if (focusRevision === null)
-        root.remove(focusEntry.key)
-      else if (focusRevision)
+      } else if (focusRevision)
         removeOpened(focusEntry.key, focusRevision)
       root.focusCompleted()
     } else if (!openingFile && exitCode === 3 && exitStatus === 0) {
@@ -513,7 +509,7 @@ Item {
   property var openedQueue: []
   function removeOpened(key, revision) {
     // A new round of removals starts without the last one's error.
-    if (!openedProc.running && openedQueue.length === 0)
+    if (!openedProc.running && openedQueue.length === 0 && activeRemovalKeys.length === 0 && pendingRemovalKeys.length === 0)
       removalError = ""
     if (openedQueue.length >= 100) {
       removalError = "Could not dismiss notifications. Try again."
@@ -532,6 +528,7 @@ Item {
       removalError = FoamyNative.UNAVAILABLE_TEXT
       return
     }
+    openedProc.acknowledged = false
     openedProc.key = openedQueue[0][0]
     openedProc.command = root.storeCommand(["opened"].concat(openedQueue[0]))
     openedQueue = openedQueue.slice(1)
@@ -549,7 +546,8 @@ Item {
     const removed = reply.removed
     // false: the row changed after the click and stays.
     if (succeeded && removed === true) {
-      removedByHelper(openedProc.key)
+      if (!openedProc.acknowledged)
+        removedByHelper(openedProc.key)
       // The row is gone; only an image copy was left behind.
       if (reply.cleaned === false)
         console.warn("Notification picture copy could not be deleted:", openedProc.key)
@@ -580,6 +578,7 @@ Item {
   }
   Process {
     id: openedProc
+    property bool acknowledged: false
     property bool launched: false
     property string key: ""
     // The resolved source (tombstone source tag), like every store process.
@@ -726,7 +725,7 @@ Item {
     }
     if (additions.size === 0)
       return true
-    if (activeRemovalKeys.length === 0 && pendingRemovalKeys.length === 0)
+    if (activeRemovalKeys.length === 0 && pendingRemovalKeys.length === 0 && !openedProc.running && openedQueue.length === 0)
       removalError = ""
     // Admit the whole batch before marking any row as removed.
     additions.forEach(function (key) {
@@ -753,44 +752,42 @@ Item {
   }
 
   function finishRemoval(exitCode, exitStatus) {
-    var i, j, p, gone
     var settled = activeRemovalKeys
+    var reloadFailed = false
+    var gone = activeRemovalKeys.slice()
     if (exitCode !== 0 || exitStatus !== 0) {
-      // Keys `opened` removed meanwhile are gone anyway: they end as removed.
+      // A concurrent opened reply proves its row is gone even on failure.
       gone = activeRemovalKeys.filter(function (key) {
         return helperRemovedKeys[key]
       })
-      // Release failed tombstones so a reload can restore entries for a retry.
-      for (i = 0; i < activeRemovalKeys.length; i++)
-        if (!helperRemovedKeys[activeRemovalKeys[i]])
-          delete removedKeys[activeRemovalKeys[i]]
-      if (storeUnavailable(exitCode)) {
-        for (p = 0; p < pendingRemovalKeys.length; p++) {
-          if (helperRemovedKeys[pendingRemovalKeys[p]]) {
-            gone.push(pendingRemovalKeys[p])
-            continue
-          }
-          delete removedKeys[pendingRemovalKeys[p]]
-          delete quietRemovalKeys[pendingRemovalKeys[p]]
-        }
-        settled = activeRemovalKeys.concat(gone)
-        pendingRemovalKeys = []
-        removalError = FoamyNative.UNAVAILABLE_TEXT
-      } else if (gone.length < activeRemovalKeys.length) {
+      if (!storeUnavailable(exitCode) && !root.helperUnavailable && gone.length < activeRemovalKeys.length) {
         removalError = "Could not dismiss notifications. Try again."
         console.warn("Notification dismissal failed:", removeErrors.text)
-        load()
+        reloadFailed = true
       }
-      if (gone.length > 0)
-        acknowledgeRemoved(gone)
-    } else {
-      acknowledgeRemoved(activeRemovalKeys)
     }
-    for (j = 0; j < settled.length; j++) {
-      delete quietRemovalKeys[settled[j]]
-      delete helperRemovedKeys[settled[j]]
+    // Another process can lose the helper while this batch is running.
+    // Settle the queue with the confirmations we already received.
+    if (root.helperUnavailable) {
+      settled = activeRemovalKeys.concat(pendingRemovalKeys)
+      gone = gone.concat(pendingRemovalKeys.filter(function (key) {
+        return helperRemovedKeys[key]
+      }))
+      pendingRemovalKeys = []
+      removalError = FoamyNative.UNAVAILABLE_TEXT
     }
+    if (gone.length > 0)
+      acknowledgeRemoved(gone)
+    var confirmed = new Set(gone)
+    settled.forEach(function (key) {
+      if (!confirmed.has(key))
+        delete removedKeys[key]
+      delete quietRemovalKeys[key]
+      delete helperRemovedKeys[key]
+    })
     activeRemovalKeys = []
+    if (reloadFailed)
+      load()
     startRemoval()
   }
 
@@ -798,6 +795,10 @@ Item {
   // The watcher acknowledges on its own ordered stdout after every row
   // emitted before this write; then their tombstones here retire.
   function acknowledgeRemoved(keys) {
+    // Keep the manual acknowledgement through the older opened reply,
+    // even when the watcher has already drained the tombstone.
+    if (openedProc.launched && keys.indexOf(openedProc.key) >= 0)
+      openedProc.acknowledged = true
     archiveRevision++
     if (watchProc.launched) {
       drainingRemovalBatches.push(keys)

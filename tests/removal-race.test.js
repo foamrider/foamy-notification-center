@@ -11,7 +11,7 @@ function service() {
   const context = vm.createContext({
     entries: [], removedKeys: {}, pageSize: 500, archiveRevision: 0,
     removeBatchSize: 200, removeQueueLimit: 20000,
-    pendingRemovalKeys: [], activeRemovalKeys: [], removalError: "",
+    openedProc: {running: false, launched: false}, openedQueue: [], pendingRemovalKeys: [], activeRemovalKeys: [], removalError: "",
     removeErrors: { text: "" },
     watchProc: {launched: false, running: false, write() {}}, drainingRemovalBatches: [], drainingRemovalCount: 0,
     removeProc: { running: false, launched: false, command: [] },

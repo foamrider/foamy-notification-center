@@ -164,7 +164,7 @@ test("live actions skip focus; missing, stock and older daemons use stock focus"
   assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
   assert.equal(state.removed.length,0)
   state.focusProc.running=false;state.finishFocus(0,0,"")
-  assert.deepEqual(Array.from(state.removed),["100-1"]);assert.equal(state.completed,1)
+  assert.deepEqual(Array.from(state.removed),[]);assert.equal(state.completed,1)
  }
  const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi"})
  state.focusProc.running=false;state.finishFocus(0,0,"invoked")
@@ -246,7 +246,7 @@ test("a focus command that can't start runs the next fallback, then reports the 
  // A normal end (exited, then running -> false) finishes once.
  state.focusNotification({key:"100-1",app:"Vivaldi"},false)
  state.focusProc.exit(0,0)
- assert.deepEqual(Array.from(state.removed),["100-1"]);assert.equal(state.completed,1);assert.equal(state.focusProc.launched,false)
+ assert.deepEqual(Array.from(state.removed),[]);assert.equal(state.completed,1);assert.equal(state.focusProc.launched,false)
 })
  test("no window silently retains history and clears stale focus feedback",()=>{
  const state=focusService();state.focusError="old error"
@@ -348,8 +348,7 @@ test("a refused picture or nothing to open focuses the sending app without an er
 })
 // After the opener opened nothing, the app focus that follows removes the
 // row only as the version the opener answered for; without one it stays. A
-// click on a row without a picture never runs the opener and keeps removing
-// by key.
+// click on a row without a picture also removes only its own revision.
 test("the app focus after a refused or missing picture removes only the row version the opener named", () => {
  const revision=SHOWN,row={key:"100-1",app:"Vivaldi",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",revision}
  const focusAfter=(code,output)=>{
@@ -372,14 +371,15 @@ test("the app focus after a refused or missing picture removes only the row vers
  again.focusNotification({...row,preview:""})
  again.focusProc.running=false; again.finishFocus(0,0,"unavailable")
  again.focusProc.running=false; again.finishFocus(0,0,"")
- assert.deepEqual(Array.from(again.removed),["100-1"])
- // No picture, or the app chosen directly: removal by key, as before.
+ assert.deepEqual(Array.from(again.removed),[])
+ assert.deepEqual(Array.from(again.openedQueue[0]),["100-1",revision])
+ // No picture, or the app chosen directly: remove the clicked revision.
  for(const useDefault of [undefined,false]) {
   const plain=focusService(); plain.focusNotification({...row,preview:""},useDefault)
   if(useDefault===undefined) { plain.focusProc.running=false; plain.finishFocus(0,0,"unavailable") }
   assert.equal(plain.focusProc.command[4],"/plugin/bin/focus-notification-app")
   plain.focusProc.running=false; plain.finishFocus(0,0,"")
-  assert.deepEqual(Array.from(plain.removed),["100-1"]); assert.equal(plain.openedProc.running,false)
+  assert.deepEqual(Array.from(plain.removed),[]); assert.deepEqual(Array.from(plain.openedProc.command),["helper","opened","100-1",revision])
  }
 })
 
@@ -412,7 +412,7 @@ function openedService() {
   releaseNotificationActions(keys){state.released.push(...keys)},entriesReset(){state.resets++},
   storeCommand(args){return ["helper"].concat(args)}})
  state.root=state
- for(const name of ["removeOpened","startOpened","finishOpened","removedByHelper","acknowledgeRemoved","visibleEntries","storeUnavailable",
+ for(const name of ["removeOpened","startOpened","finishOpened","removedByHelper","acknowledgeRemoved","retireRemovalBatches","visibleEntries","storeUnavailable",
   "remove","removeMany","startRemoval","finishRemoval"]) {
   const start=source.indexOf(`  function ${name}(`);assert.notEqual(start,-1,name)
   vm.runInContext(source.slice(start,source.indexOf("\n  }",start)+4),state)
@@ -483,6 +483,41 @@ test("a removal opened confirms during a dismissal of the same row releases Foam
   state.finish(0,dismissal?'{"ok":true,"removed":true}':'{"ok":true,"removed":false}')
   assert.deepEqual(state.released,["100-1"],`dismissal ${dismissal} first`)
  }
+})
+
+test("a watcher acknowledgement before the opened reply releases the key once", () => {
+ const state=openedService()
+ state.remove("100-1")
+ state.removeOpened("100-1",SHOWN)
+ state.removeProc.running=false
+ state.finishRemoval(0,0)
+ state.retireRemovalBatches(false)
+ state.finish(0,'{"removed":true}')
+ assert.deepEqual(state.released,["100-1"])
+})
+
+test("a confirmed pending removal settles when another operation loses the helper", () => {
+ const state=openedService()
+ state.remove("100-1")
+ state.removeMany(["100-2","100-3"])
+ state.removeOpened("100-2",SHOWN)
+ state.finish(0,'{"removed":true}')
+ state.storeUnavailable(127)
+ state.removeProc.running=false
+ state.finishRemoval(0,0)
+ assert.deepEqual(state.released,["100-1","100-2"])
+ assert.deepEqual(Array.from(state.pendingRemovalKeys),[])
+ assert.equal(state.removedKeys["100-3"],undefined)
+})
+
+test("opening a picture keeps the dismissal error while the next batch runs", () => {
+ const state=openedService()
+ state.remove("100-1")
+ state.remove("100-2")
+ state.removeProc.running=false
+ state.finishRemoval(1,0)
+ state.removeOpened("100-3",SHOWN)
+ assert.match(state.removalError,/Could not dismiss/)
 })
 
 // A new round of removals starts without the error of the last one.
@@ -1008,6 +1043,17 @@ test("a click that opens the archived copy keeps the row and its copy; one that 
  }
  // Replaced between the click and the helper's read: the helper answers for
  // the row shown only, so nothing opens or goes, and the panel reloads.
+ const focused=focusService()
+ focused.focusNotification(rows.get("100-2"),false)
+ replace("100-2")()
+ focused.focusProc.running=false
+ focused.finishFocus(0,0,"")
+ assert.deepEqual(Array.from(focused.openedProc.command),["helper","opened","100-2",rows.get("100-2").revision])
+ const opened=helper.spawnSync(Array.from(focused.openedProc.command).slice(1),{env,encoding:"utf8"})
+ assert.equal(opened.status,0,opened.stderr)
+ assert.equal(JSON.parse(opened.stdout).removed,false)
+ assert.deepEqual(Array.from(focused.removed),[])
+ newer("100-2")
  const early=click("100-2",()=>{},replace("100-2"))
  assert.equal(early.loads,1);assert.equal(early.removed.length,0);assert.equal(early.openedProc.running,false)
  assert.equal(early.focusProc.command[4],path.resolve(__dirname,"..")+"/bin/open-notification-image","no app focus ran")

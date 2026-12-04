@@ -101,8 +101,9 @@ Git settings; see Foamy Notifications' README. Each command shows exactly as
 the prompt showed it, one quoted argument per line, with every character
 outside printable ASCII as its code (for example `\u{E5}` for å), because
 letters of different scripts can look the same, and a space as `\u{20}`, so
-it stays visible where a long argument wraps. The trash button removes one, also a built-in one,
-and Foamy asks again the next time. The section only removes: Foamy owns the
+it stays visible where a long argument wraps. The trash button requests removal,
+including for a built-in command. The row stays visible until Foamy Notifications
+confirms the removal. The next click on that command asks for approval. The section only removes: Foamy owns the
 list (`approvedCommands`, `removeApprovedCommand`) and only its prompt adds to
 it or brings a removed built-in command back.
 The section shows only with a Foamy that approves commands (see below).
@@ -208,12 +209,11 @@ original; a notification sender cannot make one, since that needs root or a
 mount namespace the helper does not share.
 `bin/open-notification-image` takes only the intent, the key and the shown
 revision, never a path, and prints whether it opened the original or the
-copy. Every answer names the row version (`revision`) it is for. An opened
-original's row, or the row of a click that focused the app because the
-opener opened nothing, is removed (`opened KEY REVISION`, under the store
-lock) only while it is still that version, so a notification that replaced it
-under the same key in the meantime stays; without a known version the row
-stays. The removal is tombstoned like a dismissal, so a later sync does not
+copy. Every answer names the row version (`revision`) it is for. When a
+click opens the original picture or focuses the sending app, the helper
+removes the clicked version under the store lock (`opened KEY REVISION`).
+A replacement under the same key stays in history. A row with an unknown
+version also stays. The removal is tombstoned like a dismissal, so a later sync does not
 bring the key back, and the panel and Foamy's copy follow without a second
 archive write. An image copy that cannot be deleted after the removal is
 reported on its own; the row is gone either way.

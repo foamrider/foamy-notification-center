@@ -160,7 +160,7 @@ test('the always-allowed commands are read from Foamy and removed by their argv 
 })
 
 test('a removal Foamy did not make says so; a list this center could not read is "failed", not Foamy\'s "unreadable"', () => {
-  for (const [answer, error] of [['busy', true], ['unavailable', true], ['missing', false]]) {
+  for (const [answer, error] of [['busy', true], ['unavailable', true], ['missing', false], ['pending', false]]) {
     const { state } = service({ approvedCommands: '{"state":"unreadable","commands":[]}', removeApprovedCommand: answer })
     state.removeApprovedCommand(['p'])
     assert.equal(state.approvalsError !== '', error, answer)
