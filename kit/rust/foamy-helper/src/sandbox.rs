@@ -1,4 +1,4 @@
-// foamy-kit 0.17.2 42f1433300609e1e2b98d28581618a034c426001d555a30f5bd487a0d7298813 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.17.3 42f1433300609e1e2b98d28581618a034c426001d555a30f5bd487a0d7298813 — do not edit; change foamy-kit and run sync
 //! Sandboxing for child processes (cargo feature `sandbox`): seccomp-BPF
 //! filters ([`BpfFilter`], generated with `seccompiler`), a Landlock
 //! restriction of what a child may execute ([`ExecOnly`], applied between

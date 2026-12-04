@@ -1,8 +1,8 @@
 # foamy-kit.lock: written by foamy-kit sync.sh; do not edit.
 # Hashes are of each file's body (the file without its stamp line);
 # notices, REVIEW.md and kit/i18n-texts.json are hashed whole. tests/kit-check.sh verifies them.
-version 0.17.2
-source 589f498f9ee6073b3261eee2fb21d142bf28f324
+version 0.17.3
+source eeab50676c361b880b63e743c1f6793b1ac75257
 components FoamyAction,FoamyClickAway,FoamyClipboard,FoamyCursor,FoamyDropdown,FoamyHeader,FoamyHeroBand,FoamyI18n,FoamyIcon,FoamyInfoNote,FoamyIpc,FoamyMenu,FoamyMotion,FoamyNative,FoamyNumberField,FoamyPalette,FoamyPeerIpc,FoamyPopup,FoamyPrefs,FoamySettings,FoamyShadow,FoamyStyle,FoamyText,FoamyTitleAction,FoamyWheelScroll,SafeTextField
 5079c3e4ecd2ca5399dff48f64327729d8e84916a4c73fbcb9e0491b16014990  .github/workflows/checks.yml
 98bd9e4430551129a6f4c309ee8ba59b66514db5ca1d4c5b7151ec308f6d632b  .github/workflows/verify-native.yml
@@ -48,7 +48,7 @@ fd98aff70d15aba2958c2b382eae54f006a53d4c876e2de9389bd4e341c5265d  kit/FoamyText.
 edd03f728467480de6d505bebdc099e6a9c9bae4d1ce830f3db6adf717bf8219  kit/FoamyWheelScroll.qml
 b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57  kit/LICENSE-LUCIDE
 717ba1949502290f8e47688ae2e323acd06c8ca47aec9f7596b15f678c1af4a2  kit/LICENSE-OMARCHY
-f2def0b7d8366350cfe4eccd4ce1fbabad9fc02a8cd6d78e6c9207a43fdd16c5  kit/SafeTextField.qml
+914a60f4a862a9bd4d474bc9bb1b6b3c2159c332208d500070c85240b94ce14e  kit/SafeTextField.qml
 2f585065dffcce41c2ad5712118ce3f4f1e19d8801c537025cb389a40f1b7ad5  kit/clipboard.sh
 4ca96fe007e5748a4510345e61d6ce86d38013d35714d466ea400d89aad8a49c  kit/i18n-texts.json
 31cd6228f43b6b189e993ba517cbf8f18c4ba2681a4e71be49b853a39d6114ba  kit/native/build-native.sh
