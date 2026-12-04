@@ -229,7 +229,7 @@ impl Store {
         }
         let assets_hash = text::sha256_hex(assets.as_bytes());
 
-        let mut ex = [const { String::new() }; 8];
+        let mut ex = [const { String::new() }; 9];
         let mut ex_format = "0".to_string();
         if let Some(line) = &existing {
             let (rows, complete) = json::parse_stream(line);
@@ -252,6 +252,7 @@ impl Store {
                         "image",
                         "preview",
                         "assetSources",
+                        "fileDigest",
                     ] {
                         fields.push(take(name, Value::str(""))?);
                     }
@@ -285,17 +286,26 @@ impl Store {
             ex_image,
             ex_preview,
             ex_sources,
+            ex_digest,
         ] = &ex;
         let images = self.images();
-        let (icon_copy, image_copy, preview_copy) =
+        // `digest`: the SHA-256 of the original bytes the accepted preview
+        // was made from, so a click can later open that original only while
+        // it is unchanged. Recorded only when the preview is accepted.
+        let (icon_copy, image_copy, preview_copy, digest) =
             if existing.is_some() && ex_format == "1" && *ex_assets == assets_hash {
-                (ex_icon.clone(), ex_image.clone(), ex_preview.clone())
+                (
+                    ex_icon.clone(),
+                    ex_image.clone(),
+                    ex_preview.clone(),
+                    ex_digest.clone(),
+                )
             } else {
                 let mut icon = images.archive(&app_icon, key, "appIcon");
                 let mut image = images.archive(&image_src, key, "image");
-                let mut preview = String::new();
+                let (mut preview, mut digest) = (String::new(), String::new());
                 if self.previews && !file_src.is_empty() {
-                    preview = images.copy(&file_src, key, "preview");
+                    (preview, digest) = images.accept(&file_src, key, "preview");
                 }
                 // Sender cleanup is not an image change: keep copies when the same original disappears.
                 if existing.is_some() && ex_format == "1" && *ex_sources == sources_hash {
@@ -306,11 +316,14 @@ impl Store {
                     if text::is_path(&image_src) && gone(&text::sender_path(&image_src)) {
                         image = ex_image.clone();
                     }
-                    if !file_src.is_empty() && gone(&file_src) {
+                    // Only when no new copy was made: the kept copy and its
+                    // digest belong together, a new copy never takes the old digest.
+                    if preview.is_empty() && !file_src.is_empty() && gone(&file_src) {
                         preview = ex_preview.clone();
+                        digest = ex_digest.clone();
                     }
                 }
-                (icon, image, preview)
+                (icon, image, preview, digest)
             };
 
         let mut entry = json::Obj::default();
@@ -332,6 +345,10 @@ impl Store {
         entry.insert("preview", Value::Str(preview_copy));
         entry.insert("file", Value::Str(file_src));
         entry.insert("fileAction", Value::Str(file_action));
+        // Absent (as in rows written before it) unless a preview was accepted.
+        if !digest.is_empty() {
+            entry.insert("fileDigest", Value::Str(digest));
+        }
         entry.insert("glyph", field(&value, "glyph").or(Value::str("")));
         entry.insert("urgency", field(&value, "urgency").or(Value::int(1)));
         entry.insert(

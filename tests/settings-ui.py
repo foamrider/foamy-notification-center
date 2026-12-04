@@ -552,7 +552,9 @@ ShellRoot {
         writeFile(editorReady, "ready")
         panel.activate(row)
         tryCompare(panel, "opened", false, roundTrip)
-        compare(store.entries.length, 0)
+        // The unchanged original opened, so `opened` removes that row version.
+        tryVerify(function() { return store.entries.length === 0 }, roundTrip, "the opened screenshot's row is removed")
+        storedUntil(function(keys) { return keys.length === 0 }, "the opened screenshot's row is gone from the archive")
         } catch (error) { console.log("SETTINGS_FAILURE screenshot", error.message, error.stack); throw error }
       }
       // A shown NotificationRow whose entry is still listed (a removed card
@@ -717,7 +719,21 @@ for host in harness.available_hosts(what="settings-ui"):
         line for line in run.log.splitlines() if "WARN" in line and "/plugin/" in line and "/plugin/kit/" not in line
     ]
     passed = f"SETTINGS_UI {CASES + 1} passed 0 failed" in run.log
-    if run.ok and passed and not warnings and not run.host_commands() and len(saves) >= 3 and saves == double:
+    # The editor got the screenshot itself: it is unchanged since its preview
+    # was accepted (the helper's `picture` checked its digest).
+    opened = run.base / "home/editor-opened"
+    opened = opened.read_text() if opened.exists() else ""
+    # By its canonical path: the helper names the file it hashed.
+    original = opened == os.path.realpath(run.base / "home/screenshot with spaces.png")
+    if (
+        run.ok
+        and passed
+        and original
+        and not warnings
+        and not run.host_commands()
+        and len(saves) >= 3
+        and saves == double
+    ):
         print(f"{host}: settings-ui passed ({len(saves)} center saves)")
         run.cleanup()
     else:
@@ -726,5 +742,6 @@ for host in harness.available_hosts(what="settings-ui"):
         print("\n".join(warnings))
         print("host commands ran:", *run.host_commands(), sep="\n  ")
         print("omarchy calls:", *double, sep="\n  ")
+        print("editor opened:", opened or "nothing")
         print(f"{host}: settings-ui FAILED; log and captures at {run.base}")
 sys.exit(status)

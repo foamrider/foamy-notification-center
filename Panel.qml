@@ -155,6 +155,10 @@ Ui.Panel {
     peerSaveError = ""
     peerLastFailed = null
     reloadPopupPreferences()
+    if (store) {
+      store.approvalsError = ""
+      store.refreshApprovedCommands()
+    }
     if (settingsPane)
       settingsPane.resetScroll()
     Qt.callLater(function () {
@@ -1254,6 +1258,15 @@ Ui.Panel {
             popupInstalled: root.popupPluginInstalled
             popupAvailable: root.popupPluginInstalled && root.popupSettingsAvailable
             loading: root.popupSettingsLoading
+            approvalsAvailable: !!root.store && root.store.foamyApproves
+            approvals: root.store ? root.store.approvedCommands : ({
+                state: "loading",
+                commands: []
+              })
+            approvalsError: root.store ? root.store.approvalsError : ""
+            onRemoveApproval: function (argv) {
+              root.store.removeApprovedCommand(argv)
+            }
             page: settingsPane
             onSave: function (scope, key, value) {
               root.savePreference(scope, key, value)

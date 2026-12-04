@@ -25,7 +25,9 @@ Unsupported, oversized, or failed images are omitted; notification text remains
 archived and app icons fall back to the app glyph. Missing conversion tools also
 omit file-backed images rather than exposing originals to the shell. Existing
 archived images are normalized before the first read, even when their sender
-files have disappeared. Opening a picture still uses its original file.
+files have disappeared. Opening a picture uses the sender's original file only
+while it is unchanged since it was accepted, else this normalized copy (see
+`clickAction` below).
 
 ```sh
 omarchy plugin add https://github.com/foamrider/foamy-notification-center.git --enable
@@ -85,6 +87,25 @@ to answer); its section shows a muted "Plugin not installed" or "Plugin not
 enabled" message. Opening this panel does not enable it. Invalid values and
 save/read failures are shown in the panel. Back or Escape returns from Settings; dropdowns
 and numeric editors consume Escape first to cancel their edit.
+
+**Always-allowed commands** lists the commands you chose **Always allow** for
+in Foamy Notifications' approval prompt: a notification that carries one of
+them runs it on click without asking. Foamy's built-in commands come first,
+marked **Built in**: `omarchy-menu-keybindings`, `omarchy-shell shell toggle
+omarchy.network` and `omarchy menu summon setup.default.agent`, from Omarchy
+4.5's first-run notices. Each only opens a menu or a panel. The first-run
+notices that start `omarchy-update`, `omarchy-setup-security-fingerprint` or
+`omarchy-setup-git` in a terminal are not built in and ask, because these
+commands change the system (the first two after sudo authentication) or your
+Git settings; see Foamy Notifications' README. Each command shows exactly as
+the prompt showed it, one quoted argument per line, with every character
+outside printable ASCII as its code (for example `\u{E5}` for å), because
+letters of different scripts can look the same, and a space as `\u{20}`, so
+it stays visible where a long argument wraps. The trash button removes one, also a built-in one,
+and Foamy asks again the next time. The section only removes: Foamy owns the
+list (`approvedCommands`, `removeApprovedCommand`) and only its prompt adds to
+it or brings a removed built-in command back.
+The section shows only with a Foamy that approves commands (see below).
 
 Select the desktop language in **Omarchy → Setup → Language**. Existing widget `language` values are ignored.
 
@@ -158,21 +179,101 @@ entries and their images (and asks Foamy Notifications to drop its own copies). 
 remain in history; stock Omarchy exceptions still apply.
 
 The default `clickAction: "Auto"` first tries the current popup action through
-Foamy Notifications. If that action is unavailable, it opens an absolute PNG,
-JPEG, GIF, or WebP path, or focuses the sending app when no image is available.
-The standard two-argument `omasnap` or legacy `tensaku-edit` screenshot action becomes a fixed
+Foamy Notifications. If that action is unavailable, it opens the notification's
+picture, or focuses the sending app when there is none. Only a picture the
+center accepted and normalized counts: one that was rejected or not converted
+(pictures off, `showPreview: false`) focuses the app instead. When it accepts a
+picture, the archive records the SHA-256 of the original bytes it converted
+(`fileDigest`). Every row the panel gets carries its `revision` (the SHA-256
+of the row as archived, about 78 bytes more per row). On a click, the helper
+(`picture KEY REVISION`) decides what opens, for the row version the panel
+showed only: a row that changed since opens nothing, removes nothing, and the
+panel reloads to show the present row.
+Without the normalized copy (`images/KEY-preview.png` in the archive, at most
+720 × 720 pixels) nothing opens and the app is focused. With it: the sender's
+original, at full size, while its SHA-256 still matches, it is a regular file
+with one link (no hard link to it elsewhere) within the 5 MiB bound whose last
+path component is not a symbolic link, and both the sender's name and the
+file's canonical path have no control character, no empty (`//`), `.` or
+`..` component, do not lead into the archive and not into `/proc` or `/dev`
+(whose names, such as `/proc/self/cwd/…`, lead to another file in each
+process). The original opens by that canonical path, the path of the file the
+helper hashed, so a name through a link (to `/proc/self/cwd` or `/dev/fd/N`,
+say) cannot lead the viewer or editor to another file. Otherwise the copy,
+named by its canonical path, which stays in history when opened; the `/proc`
+and `/dev` rule is not applied to it, since it is the helper's own file in
+its store. A second mount of the store (a bind mount) would give a cached copy
+another path with one link, which the helper would then take for an
+original; a notification sender cannot make one, since that needs root or a
+mount namespace the helper does not share.
+`bin/open-notification-image` takes only the intent, the key and the shown
+revision, never a path, and prints whether it opened the original or the
+copy. Every answer names the row version (`revision`) it is for. An opened
+original's row, or the row of a click that focused the app because the
+opener opened nothing, is removed (`opened KEY REVISION`, under the store
+lock) only while it is still that version, so a notification that replaced it
+under the same key in the meantime stays; without a known version the row
+stays. The removal is tombstoned like a dismissal, so a later sync does not
+bring the key back, and the panel and Foamy's copy follow without a second
+archive write. An image copy that cannot be deleted after the removal is
+reported on its own; the row is gone either way.
+The helper finds the row by reading the archive one line at a time (a line
+over 1 MiB is skipped), without an index. A large archive slows the click: in
+one measurement, 1,000 rows of 786 KB (786 MB) took 2.4 s for the last row and
+3.4 s for a missing key, against the opener's 5 s limit, so an archive at the
+10,000-item maximum with rows that large would exceed it and the click ends
+with the image error. A sender can slow a click this way, but cannot hide
+another notification's row.
+Rows archived before this check have no digest and open the copy. The check
+and the opening are not one step: a process that can write to the original's
+directory, or to any directory above it, or that can replace one of those
+directories with a symbolic link, can swap the file after the helper's check
+and before the viewer or editor opens it. Only a final symbolic link is
+refused. The standard two-argument `omasnap` or legacy `tensaku-edit` screenshot action becomes a fixed
 `edit-screenshot` intent, so screenshots remain editable after expiry or
-reload. Editing prefers Omasnap, falls back to Tensaku, and finally to
-`xdg-open` when neither editor is installed. Other images open with `xdg-open`. Missing files, unavailable apps, or immediate launch failures leave
+reload, but only while the original is unchanged; a changed, missing or
+unverifiable original shows the copy in the image viewer instead, never in an
+editor. Editing prefers Omasnap, falls back to Tensaku, and finally to
+`xdg-open` when neither editor is installed. Other images open with `xdg-open`. Unavailable apps or immediate launch failures leave
 the entry available for retry.
 
 With Foamy Notifications, a notification it received in this shell keeps the
 popup's click and buttons here for 24 hours: the sender's own actions while the
 sender is live, and Omarchy click commands and `--action` buttons. Foamy holds
-them in memory and runs them (`centerActions`, `invokeCenterAction`); the center
+them in memory and runs them (`centerActions`, `invokeCenterActionWithApproval`); the center
 only shows their labels and passes on which one was pressed (number keys 1–9 on
 the keyboard cursor's row). They are gone after a shell restart, 100 newer
 notifications, or 24 hours, and the row then falls back as below.
+
+Foamy runs an Omarchy click command or `--action` button only after you
+approved that exact command in its own prompt, also for a click here: the
+first time, the click opens Foamy's prompt above its pop-ups, nothing runs and
+this list shows "Approve or cancel the command in the pop-up notification."
+When Foamy answers `checking` (it asks its helper whether the command is
+always allowed, then runs it or opens its prompt), the panel closes as after a
+click that ran, so the prompt is not hidden behind it.
+The entry stays until the command ran. The center asks Foamy to run a click or
+a button only when Foamy's latest `storeInfo` answer has `"commandApproval":
+true`, and only through `invokeDefaultWithApproval` and
+`invokeCenterActionWithApproval`, which only a Foamy with the prompt has. While
+Foamy changes (`peerChanged store`) or reports that it is not ready, the center
+forgets that answer and the buttons it read, and an answer that the Foamy it
+asked gives after that (about the source, the buttons, the list, a removal, a
+press or a click) counts for nothing, and a press that waited for it no longer
+blocks the next one. With an older Foamy it shows no
+buttons and a click uses the fixed picture opener or app focus, as for stock
+Omarchy; an older Foamy that replaced a newer one between two reads answers
+those calls with an error and runs nothing.
+
+The settings page lists the always-allowed commands as Foamy sends them. When
+Foamy says its list could not be read, the page says that no command is
+allowed. When the page itself cannot read Foamy's answer (no answer, or a reply
+with an entry the page cannot show or that does not say whether it is built
+in, an argument list Foamy's helper would reject, or more than 100 of your
+commands or 16 built-in ones), it says only that, never a shorter list: it
+does not know what Foamy allows. A command longer than 4,096 shown characters
+is cut with "…" and can still be removed. Foamy's other messages about the
+list (it is full, or a change could not be saved) show translated under it.
 
 Sender commands (`exec` and `execArgv`) are never replayed or kept in the archive.
 Custom screenshot editors work while their popup action is live; after expiry,
@@ -221,13 +322,14 @@ Omarchy (`~/.local/state/omarchy/notifications`, arrays or older per-file archiv
 and an older Foamy without `storeInfo` is read at its legacy location. Dismissing
 or clearing here asks Foamy (`releaseHistory`, `releaseHistoryBefore`) to drop its
 copies; Foamy reports handled clicks with `foamy.notification-center.store
-handled` and in its journal, and tells the center to re-read with `peerChanged`.
+handled` and in its journal, and tells the center to re-read with `peerChanged`
+(`store`, `preferences`, `actions`, or `approvals` for the always-allowed commands).
 These calls are answered in-process.
 Changing the enabled plugin in `shell.json` re-resolves the source. There is no periodic archive polling;
 opening the panel also requests a fresh list. Reads which overlap newer events
 are retried, and duplicate filesystem events skip retention work.
 
-When Foamy Notifications is running, Auto clicks without pictures request the exact live
+When Foamy Notifications is running (and states `commandApproval`), Auto clicks without pictures request the exact live
 notification's default action, letting the browser or app open its own destination.
 Foamy keeps live browser callbacks available when popups expire, are hidden, or
 are silenced. Clicking those history entries can still open the original destination.
@@ -336,6 +438,7 @@ bash tests/kit-check.sh
 python3 tests/browser-ui.py
 python3 tests/settings-ui.py
 python3 tests/settings-number.py
+python3 tests/settings-approvals.py
 python3 tests/images-ui.py
 python3 tests/panel-ui.py
 python3 tests/rtl-rows.py

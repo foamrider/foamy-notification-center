@@ -17,11 +17,11 @@ function service() {
     removeProc: { running: false, launched: false, command: [] },
     entriesReset() {}, entryAdded() {}, storeCommand(args) { return args }, storeUnavailable() { return false },
     Quickshell: { execDetached() {} },
-    quietRemovalKeys: {}, foamySource: true, peer: { call() {} },
+    quietRemovalKeys: {}, helperRemovedKeys: {}, foamySource: true, peer: { call() {} },
     searchQuery: "", entriesQuery: "", listLimit: 500, hasMore: false, unreadSource: [], reloadArchive: { restart() {} }
   })
   context.root = context
-  for (const name of ["remove", "removeMany", "startRemoval", "finishRemoval", "retireRemovalBatches", "finishClear", "absorb", "absorbUnread", "visibleEntries"]) {
+  for (const name of ["remove", "removeMany", "startRemoval", "finishRemoval", "acknowledgeRemoved", "retireRemovalBatches", "finishClear", "absorb", "absorbUnread", "visibleEntries"]) {
     const start = source.indexOf(`  function ${name}(`)
     assert.notEqual(start, -1, name)
     const end = source.indexOf("\n  }", start) + 4

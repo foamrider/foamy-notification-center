@@ -102,6 +102,12 @@ ShellRoot {
     property int dndToggles: 0
     function refreshLiveActions() {}
     function pressAction(row, index) {}
+    // Foamy's always-allowed commands (Service.qml): none from this stand-in.
+    property bool foamyApproves: false
+    property var approvedCommands: ({ state: "loading", commands: [] })
+    property string approvalsError: ""
+    function refreshApprovedCommands() {}
+    function removeApprovedCommand(argv) {}
     function faviconSource(row) { return "" }
     function warmBrowserIcons(rows) {}
     function markSeen() {}
