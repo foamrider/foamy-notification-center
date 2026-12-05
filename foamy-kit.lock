@@ -1,8 +1,8 @@
 # foamy-kit.lock: written by foamy-kit sync.sh; do not edit.
 # Hashes are of each file's body (the file without its stamp line);
 # notices, REVIEW.md and kit/i18n-texts.json are hashed whole. tests/kit-check.sh verifies them.
-version 0.17.3
-source eeab50676c361b880b63e743c1f6793b1ac75257
+version 0.18.0
+source 365a075ca8a79719050f21b5b34627b5f42b257a
 components FoamyAction,FoamyClickAway,FoamyClipboard,FoamyCursor,FoamyDropdown,FoamyHeader,FoamyHeroBand,FoamyI18n,FoamyIcon,FoamyInfoNote,FoamyIpc,FoamyMenu,FoamyMotion,FoamyNative,FoamyNumberField,FoamyPalette,FoamyPeerIpc,FoamyPopup,FoamyPrefs,FoamySettings,FoamyShadow,FoamyStyle,FoamyText,FoamyTitleAction,FoamyWheelScroll,SafeTextField
 5079c3e4ecd2ca5399dff48f64327729d8e84916a4c73fbcb9e0491b16014990  .github/workflows/checks.yml
 98bd9e4430551129a6f4c309ee8ba59b66514db5ca1d4c5b7151ec308f6d632b  .github/workflows/verify-native.yml
@@ -31,7 +31,7 @@ ac985fdddb1be105d4ca5590c31fb7972e55cf5b05a792ef618a80afda25980f  kit/FoamyMotio
 cafaa5756e1f001328ddccb77202af8a4f308471dbb55532c44c23df6df67bf9  kit/FoamyNumberField.qml
 8fd27af6a5b949d666130774bebbde212929d7d1b8bce0f99dc4c9de5908700e  kit/FoamyPalette.qml
 551330bdcaa04e8f39138b3fb011675e5742d1c007586f7341d738307bc6c2ad  kit/FoamyPeerIpc.qml
-fc80b2184a8c65ad07a3d9a1d88a6a29d825265aed14e2b0779f2335c310cb1c  kit/FoamyPopup.qml
+866891c6e36c9abdc83286f89a5e10f08630346a4403a6c197bd7b02954fb4dd  kit/FoamyPopup.qml
 6cc5852ff9a1eabd8b4868035a9e246f36382c48fc90bebeafb87859239d3432  kit/FoamyPrefs.js
 7a2d60361f0ea0176830ab8c3911a4ed157c0b9b6171b70bb1ae283611c0d7e9  kit/FoamyPrefsQueue.qml
 4b03f2d9e8fff85a29ab30909dc4bef9c3c0e84a138bd804f804fd7758daf8bc  kit/FoamySettingsError.qml

@@ -1,4 +1,4 @@
-// foamy-kit 0.17.3 8432a0e41a49b33ce8fb3a09d48443a69a514b0c61ddd867930c56df2366e2f5 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.18.0 8432a0e41a49b33ce8fb3a09d48443a69a514b0c61ddd867930c56df2366e2f5 — do not edit; change foamy-kit and run sync
 use super::*;
 use std::time::Duration;
 

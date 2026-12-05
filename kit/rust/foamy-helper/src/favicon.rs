@@ -1,4 +1,4 @@
-// foamy-kit 0.17.3 4dea16f452cebeea19aa67314d201ca4031f648b02b9f5cea646336c96a8d0ce — do not edit; change foamy-kit and run sync
+// foamy-kit 0.18.0 4dea16f452cebeea19aa67314d201ca4031f648b02b9f5cea646336c96a8d0ce — do not edit; change foamy-kit and run sync
 //! Website favicons from the local caches of Chromium-family browsers,
 //! **without any web request** (cargo feature `favicon`). A port of
 //! foamy-notifications' and foamy-notification-center's

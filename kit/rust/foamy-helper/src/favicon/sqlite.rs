@@ -1,4 +1,4 @@
-// foamy-kit 0.17.3 159dd6dfa569f600e3c92b80d3eb25d0718b41225f71ba97e581ad1987f2f477 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.18.0 159dd6dfa569f600e3c92b80d3eb25d0718b41225f71ba97e581ad1987f2f477 — do not edit; change foamy-kit and run sync
 //! A minimal read-only SQLite reader: exactly what the favicon lookup needs
 //! and nothing more. It reads the file format (rollback databases and
 //! committed WAL frames, UTF-8 only), walks table b-trees, decodes records
