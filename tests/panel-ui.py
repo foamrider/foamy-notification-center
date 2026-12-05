@@ -501,15 +501,20 @@ ShellRoot {
         mouseMove(panel.view, 1, 1)
       }
 
-      function test_compact_stack_dismiss_hover_has_clearance() {
+      function test_compact_stack_header_matches_popup_spacing_and_keeps_relative_time() {
         panel.settings = ({compact: true})
         openThreeStacks()
         var header = rowItem(0)
         var headerButton = findChild(header, "notificationStackDismiss")
+        mouseMove(panel.view, 1, 1)
+        same(header.height, Style.space(32), "the stack uses the compact popup header height")
+        check(headerButton.visible && headerButton.opacity === 1, "the dismiss button shows before hover")
+        same(headerButton.width, Style.space(24), "the stack uses the popup dismiss button width")
+        same(findChild(header, "notificationStackTime").text, "now", "the stack keeps relative time")
         mouseMove(headerButton, headerButton.width / 2, headerButton.height / 2)
         waitUntil(function() { return headerButton.hovered }, "the stack dismiss button highlights under the pointer")
         var tile = headerButton.mapToItem(header, 0, 0)
-        var inset = Style.space(6)
+        var inset = Style.space(4)
         check(tile.y >= inset && header.height - tile.y - headerButton.height >= inset
               && header.width - tile.x - headerButton.width >= inset, "the compact stack leaves space around the dismiss highlight")
         mouseMove(panel.view, 1, 1)
@@ -874,8 +879,8 @@ assert SHELL.count("function test_") == CASES and EDGE in SHELL, "CASES no longe
 LIGHT_SHELL = SHELL.replace("function test_", "function off_").replace(EDGE.replace("test_", "off_"), EDGE)
 LIGHT_SHELL = LIGHT_SHELL.replace("function off_saved_screenshot_actions(", "function test_saved_screenshot_actions(")
 LIGHT_SHELL = LIGHT_SHELL.replace(
-    "function off_compact_stack_dismiss_hover_has_clearance(",
-    "function test_compact_stack_dismiss_hover_has_clearance(",
+    "function off_compact_stack_header_matches_popup_spacing_and_keeps_relative_time(",
+    "function test_compact_stack_header_matches_popup_spacing_and_keeps_relative_time(",
 )
 # Each run: its theme, its shell, its cases and the saves its cases make.
 RUNS = (("dim-red", DIM_RED, SHELL, CASES, [SAVE, SAVE]), ("light", "light", LIGHT_SHELL, 3, []))
