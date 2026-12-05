@@ -1,4 +1,4 @@
-// foamy-kit 0.18.0 914a60f4a862a9bd4d474bc9bb1b6b3c2159c332208d500070c85240b94ce14e — do not edit; change foamy-kit and run sync
+// foamy-kit 0.18.1 914a60f4a862a9bd4d474bc9bb1b6b3c2159c332208d500070c85240b94ce14e — do not edit; change foamy-kit and run sync
 import QtQuick
 import QtQuick.Controls as Controls
 import Quickshell.Io

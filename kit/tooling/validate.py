@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# foamy-kit 0.18.0 e83cd76752660325da37173f5cc840ad523be2979ff803be2c191c0502ba84fc — do not edit; change foamy-kit and run sync
+# foamy-kit 0.18.1 e83cd76752660325da37173f5cc840ad523be2979ff803be2c191c0502ba84fc — do not edit; change foamy-kit and run sync
 """The one validation command of foamy-kit and every Foamy plugin.
 
 Run it as `tests/validate.sh` (sync.sh writes that wrapper and this file into

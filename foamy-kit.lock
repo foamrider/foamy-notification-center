@@ -1,15 +1,16 @@
 # foamy-kit.lock: written by foamy-kit sync.sh; do not edit.
 # Hashes are of each file's body (the file without its stamp line);
 # notices, REVIEW.md and kit/i18n-texts.json are hashed whole. tests/kit-check.sh verifies them.
-version 0.18.0
-source c1360deb79f176d2793a328ccd3d1b17a79aebb5
-components FoamyAction,FoamyClickAway,FoamyClipboard,FoamyCursor,FoamyDropdown,FoamyHeader,FoamyHeroBand,FoamyI18n,FoamyIcon,FoamyInfoNote,FoamyIpc,FoamyMenu,FoamyMotion,FoamyNative,FoamyNumberField,FoamyPalette,FoamyPeerIpc,FoamyPopup,FoamyPrefs,FoamySettings,FoamyShadow,FoamyStyle,FoamyText,FoamyTitleAction,FoamyWheelScroll,SafeTextField
+version 0.18.1
+source fe14bffaf89d8850148e08c98bc686be34547ce0
+components FoamyAction,FoamyBusyIcon,FoamyClickAway,FoamyClipboard,FoamyCursor,FoamyDropdown,FoamyHeader,FoamyHeroBand,FoamyI18n,FoamyIcon,FoamyInfoNote,FoamyIpc,FoamyMenu,FoamyMotion,FoamyNative,FoamyNumberField,FoamyPalette,FoamyPeerIpc,FoamyPopup,FoamyPrefs,FoamySettings,FoamyShadow,FoamyStyle,FoamyText,FoamyTitleAction,FoamyWheelScroll,SafeTextField
 5079c3e4ecd2ca5399dff48f64327729d8e84916a4c73fbcb9e0491b16014990  .github/workflows/checks.yml
 98bd9e4430551129a6f4c309ee8ba59b66514db5ca1d4c5b7151ec308f6d632b  .github/workflows/verify-native.yml
 23adc6c9c393c6f29eab5dcbabc13a27a38abdee1cf78c07efb69879dc28f6f7  .oxlintrc.json
 771e7eeb95d50551c7a7a8038f0d033ad3385a63b90f6d767133f5f15b872d5a  .qmlformat.ini
 b04f4e648e7bab0d42d83735e88a4250020233089d0b2fa5dd7264cbf2400bcc  REVIEW.md
-d1edd2df4b165a60567d9e7a01cc2f2e5b80660c1c84ecafe01cf1380af11063  kit/FoamyAction.qml
+9f31282d1f5d8bb5b3dfc409f5b16358aa416f149cce2cdb1c68aa4368ad2b20  kit/FoamyAction.qml
+f2640a519e199f6997700b2905bff3f2b62ff1e18ea9c5406381ba044a1a6036  kit/FoamyBusyIcon.qml
 8dcfc8720fe0a2299a6c9c901be2f85bc2f9ba92170697e477d716be9cb9e8cf  kit/FoamyClickAway.qml
 cbc26d6a043bec397561973249cfec1a2a1ce2b9d4ce634d5daa43851d0c029d  kit/FoamyClipboard.qml
 1604f2e9bb6c6e2b05a42d33486a69adbcdb32bf731528ec44ce7aeb2d1814e3  kit/FoamyCursor.qml
@@ -54,7 +55,7 @@ b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57  kit/LICENSE-LU
 31cd6228f43b6b189e993ba517cbf8f18c4ba2681a4e71be49b853a39d6114ba  kit/native/build-native.sh
 35e99a5c3fac1c4f170bdda15a0a6edc6a0cd4c6f1d180e7caf880f426cfe903  kit/native/native.py
 90b1a10f5f5005c94031f36fef0ad3d8e705cf4e13372dd8362ef4579e0a93df  kit/node-loader.cjs
-4d9993cf4dd51e24a1f73b83697fa57d74dd6f2c0f8dff4627e1267d055a174d  kit/qmldir
+cc03a1730c17fe99c306c777eb6f0fd5252303ac6aa095f0feb677dc39fde4b2  kit/qmldir
 03a078fa4506da58c930d014ac3a0b5a33651804537502ef2211d6c1f02b2017  kit/rust/foamy-helper/Cargo.toml
 5592404e3c4e7163e2f415b7a176ff06d9638d3fd2a0080079905c703395e9d1  kit/rust/foamy-helper/src/child.rs
 4dea16f452cebeea19aa67314d201ca4031f648b02b9f5cea646336c96a8d0ce  kit/rust/foamy-helper/src/favicon.rs
