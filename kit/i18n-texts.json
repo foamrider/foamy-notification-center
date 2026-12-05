@@ -6,5 +6,19 @@
   {"component": "FoamyPrefs", "text": "That value isn't allowed.", "source": "FoamyPrefsQueue.error and failed(), FoamyPrefsQueue.storedProblems, FoamyPrefs.NOT_ALLOWED"},
   {"component": "FoamyPrefs", "text": "Settings can't be saved: this widget has no bar entry.", "source": "FoamyPrefsQueue.error and failed(), FoamyPrefs.NO_ENTRY"},
   {"component": "FoamyPrefs", "text": "The saved list in shell.json isn't valid, so it wasn't replaced.", "source": "FoamyPrefsQueue.error and failed(), FoamyPrefs.STORED_INVALID"},
-  {"component": "FoamyPrefs", "text": "Couldn't save the setting.", "source": "FoamyPrefsQueue.error and failed()"}
+  {"component": "FoamyPrefs", "text": "Couldn't save the setting.", "source": "FoamyPrefsQueue.error and failed()"},
+  {"component": "FoamyExternalEditor", "text": "_Cancel", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "_Save", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "_Monday", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "_Tuesday", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "_Wednesday", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "T_hursday", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "_Friday", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "S_aturday", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "Su_nday", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "From", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "To", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "Local time. Turn a day off to skip it. Overnight ranges are supported.", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "These changes are too long to save together. Shorten the text and try again.", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "Use HH:MM. Only the end time can be 24:00.", "source": "foamy_editor.py"}
 ]

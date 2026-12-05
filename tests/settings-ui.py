@@ -29,7 +29,7 @@ import harness  # noqa: E402  (foamy-kit's preview/harness.py)
 
 PLUGIN = Path(__file__).resolve().parents[1]
 # Test functions in SHELL; QtTest's pass count also includes its initTestCase.
-CASES = 11
+CASES = 12
 
 SHELL = r"""pragma ComponentBehavior: Bound
 import QtQuick
@@ -44,12 +44,15 @@ import "plugin/Preferences.js" as PluginPreferences
 import "plugin/kit" as Kit
 ShellRoot {
   id: root
+  Kit.FoamyPeerIpc { id: peerEvents }
   // The shell's language file: Arabic turns FoamyI18n.rightToLeft on.
   FileView { id: language; path: Quickshell.env("OMARCHY_LANGUAGE_FILE") }
   property var config: ({})
   property bool failSave: false
   property bool dnd: false
   property int snoozedMinutes: 0
+  property bool foamySourceEnabled: false
+  property var persistenceStatus: undefined
   // Every `unsnooze` key, in order: "*" clears the old timer before a new
   // snooze, "" resumes.
   property var unsnoozed: []
@@ -86,6 +89,12 @@ ShellRoot {
       if ((config.disabledPlugins || []).indexOf("foamy.notifications") >= 0) return null
       return (config.plugins || []).filter(function(p) { return p.id === "foamy.notifications" })[0] || null
     }
+    function storeInfo(): string {
+      if (!root.foamySourceEnabled) return ""
+      var path = Quickshell.env("HOME") + "/.local/state/omarchy/notifications/"
+      return JSON.stringify({layout: "foamy-files", version: 2, ready: true, state: path + "state.json",
+                             popups: path + "popups", history: path + "history", handled: path + "handled"})
+    }
     function preferences(): string {
       var stored = entry()
       if (!stored) return ""
@@ -93,7 +102,7 @@ ShellRoot {
       PluginPreferences.popupFields.forEach(function(field) {
         values[field.key] = PluginPreferences.value("popups", stored, field.key)
       })
-      return JSON.stringify({settings: values, error: "", saving: false, saveError: ""})
+      return JSON.stringify({settings: values, error: "", saving: false, saveError: "", settingsPersistenceError: root.persistenceStatus})
     }
     function setPreference(key: string, valueJson: string): string {
       var value
@@ -151,6 +160,8 @@ ShellRoot {
     property bool hideLabels: false
     property bool foregroundAnimationEnabled: false
     property var activePopout: false
+    function showTooltip(owner, text) {}
+    function hideTooltip(owner) {}
     function requestPopout(key) { activePopout = key }
     function releasePopout(key) { if (activePopout === key) activePopout = false }
   }
@@ -632,6 +643,65 @@ ShellRoot {
         tryVerify(function() { return !store.listing && store.entries.length === 0 && store.removalError === "" }, roundTrip, "the list stays empty after a reload")
         tryVerify(function() { return !control("clearAllNotifications").actionEnabled }, roundTrip, "Clear all is off for an empty list")
         } catch (error) { console.log("SETTINGS_FAILURE dismiss", error.message, error.stack); throw error }
+      }
+      function test_10_session_only_silencing() {
+        try {
+        var config = JSON.parse(configFile.text())
+        config.plugins = [{id: "foamy.notifications"}]
+        writeFile(configFile, JSON.stringify(config))
+        root.foamySourceEnabled = true
+        store.resolveSource()
+        tryCompare(store, "sourceKind", "foamy", roundTrip)
+        var line = control("notificationError")
+        var header = panel.header, menu = header.menu
+        function publishStatus() {
+          var answer = null
+          peerEvents.call("foamy.notification-center.store", "peerChanged", ["preferences"], function(ok, text) {
+            answer = ok ? text : "failed"
+          })
+          tryVerify(function() { return answer !== null }, roundTrip, "the Center receives the preferences event")
+          compare(answer, "ok")
+        }
+        var warning = "Silencing and snooze changes apply only to this session. Check the notification settings file and reload the service."
+        var bell = Array.from(panel.children).find(item => item.tooltipText !== undefined)
+        // Released peers omit the field and still accept a DND toggle.
+        var before = root.dnd
+        header.openMenu(true)
+        tryCompare(store, "dndBusy", false, roundTrip)
+        menu.activate(0)
+        tryCompare(panel, "dnd", !before, roundTrip)
+        compare(line.text, "")
+        // The write fails after the daemon has already acknowledged the toggle.
+        root.persistenceStatus = "Notification settings could not be saved."
+        publishStatus()
+        tryCompare(line, "text", warning, roundTrip)
+        compare(bell.tooltipText, warning)
+        verify(bell.active && !bell.dimmed, "the bell shows the warning even while silenced")
+        capture(panel.view, "session-only-silencing")
+        // With no disk revision the next edit still works in memory. An
+        // ordinary successful isDnd/snoozes refresh cannot clear the warning.
+        header.openMenu(true)
+        var snooze = header.menuItems[1]
+        tryCompare(snooze, "enabled", true, roundTrip)
+        menu.activate(menu.entries.indexOf(snooze))
+        menu.activate(menu.entries.indexOf(snooze.items[1]))
+        tryCompare(root, "snoozedMinutes", 60, roundTrip)
+        tryCompare(store, "snoozeBusy", false, roundTrip)
+        compare(line.text, warning)
+        panel.close()
+        compare(bell.tooltipText, warning)
+        var oldDnd = root.dnd
+        tryCompare(store, "dndBusy", false, roundTrip)
+        mouseClick(bell, bell.width / 2, bell.height / 2, Qt.RightButton)
+        tryCompare(panel, "dnd", !oldDnd, roundTrip)
+        compare(panel.opened, false)
+        compare(bell.tooltipText, warning, "the originating bell still reports session-only changes")
+        root.persistenceStatus = ""
+        publishStatus()
+        tryVerify(function() { return bell.tooltipText !== warning }, roundTrip, "successful persistence clears the bell warning")
+        panel.open()
+        tryCompare(line, "text", "", roundTrip)
+        } catch (error) { console.log("SETTINGS_FAILURE session-only", error.message, error.stack); throw error }
       }
       onCompletedChanged: if (completed) {
         console.log("SETTINGS_UI", qtest_results.passCount, "passed", qtest_results.failCount, "failed")

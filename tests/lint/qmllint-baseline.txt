@@ -23,7 +23,6 @@ Service.qml: block-scope-var-declaration: var declaration in block scope is hois
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var done = ({})
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var key = String(keys[i] || "")
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var key = String(keys[i] || "")
-Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var result = String(output || "").trim()
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var state = Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state";
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var updated = entries.slice()
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var value = JSON.parse(snoozeProbeOutput.text)

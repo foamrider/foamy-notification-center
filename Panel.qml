@@ -104,6 +104,7 @@ Ui.Panel {
   }
 
   readonly property bool dnd: store ? store.doNotDisturb : false
+  readonly property string persistenceWarning: store && store.settingsPersistenceFailed ? tr("Silencing and snooze changes apply only to this session. Check the notification settings file and reload the service.") : ""
   function toggleDnd() {
     if (store)
       store.toggleDnd()
@@ -130,7 +131,7 @@ Ui.Panel {
   property var peerLastFailed: null
   readonly property bool saving: prefs.saving || activePopupSave !== null
   readonly property var preferenceActive: prefs.current || activePopupSave
-  readonly property string settingsError: prefs.error ? tr(prefs.error) : peerSaveError ? tr(peerSaveError) : ""
+  readonly property string settingsError: prefs.error ? tr(prefs.error) : peerSaveError ? tr(peerSaveError) : persistenceWarning
   readonly property bool canRetrySettings: !saving && !prefs.busy && Object.keys(pendingPopupPreferences).length === 0 && (prefs.canRetry || peerLastFailed !== null)
 
   function retrySettingsSave() {
@@ -149,6 +150,7 @@ Ui.Panel {
     if (header)
       header.closeMenu()
     endSearch()
+    approvalHint.stop()
     editingSettings = true
     prefs.error = ""
     prefs.lastFailed = null
@@ -473,8 +475,18 @@ Ui.Panel {
     })
   }
 
+  // The peer cannot report a cancellation. Give a short hint only to the
+  // panel visit that asked, without leaving an approval state behind.
+  Timer {
+    id: approvalHint
+    interval: 6000
+  }
   Connections {
     target: root.store
+    function onActionApprovalPending(visit) {
+      if (root.opened && !root.editingSettings && root.actionVisit === visit)
+        approvalHint.restart()
+    }
     function onFocusCompleted() {
       root.close()
     }
@@ -644,12 +656,14 @@ Ui.Panel {
   function activate(row) {
     if (!row || clickAction === "Nothing")
       return
+    approvalHint.stop()
     if (store)
       store.focusNotification(row, clickAction === "Auto", "", root.actionVisit)
   }
 
   // A button Foamy Notifications can still press (number keys on the cursor's row).
   function pressAction(row, index) {
+    approvalHint.stop()
     if (store)
       store.pressAction(row, index, root.actionVisit)
   }
@@ -665,6 +679,7 @@ Ui.Panel {
 
   onOpenedChanged: {
     // Action feedback belongs to this panel visit, not the persistent archive.
+    approvalHint.stop()
     actionVisit = ({})
     if (store && !store.screenshotTarget)
       store.focusError = ""
@@ -716,7 +731,7 @@ Ui.Panel {
     // the glyph the shell's own DND indicator uses, so the bar never shows two
     // different pictures of one state.
     text: root.dnd ? "\uDB80\uDC9B" : "\uDB80\uDC9A"
-    dimmed: root.dnd
+    dimmed: root.dnd && !root.persistenceWarning
 
     // The Highlight marker: no shape added beside the bell, the bell itself
     // recoloured. BarIconButton already draws its glyph in activeColor while
@@ -724,9 +739,11 @@ Ui.Panel {
     // a thing wants you, so this is that state rather than a second drawing of
     // it. Accent instead of the inherited urgent, because unread mail is not
     // an emergency.
-    active: root.badge === "Highlight" && root.unread > 0
-    activeColor: Commons.Color.accent
+    active: root.persistenceWarning !== "" || root.badge === "Highlight" && root.unread > 0
+    activeColor: root.persistenceWarning ? FoamyPalette.onSurface(FoamyPalette.error) : Commons.Color.accent
     tooltipText: {
+      if (root.persistenceWarning)
+        return root.persistenceWarning
       if (root.dnd)
         return root.unread > 0 ? root.tr("Silenced · %1 new", root.unread) : root.tr("Notifications silenced")
       if (root.unread === 1)
@@ -1047,13 +1064,14 @@ Ui.Panel {
             x: FoamyStyle.padding
             width: parent.width - FoamyStyle.padding * 2
             textFormat: Text.PlainText
-            text: keyCatcher.search.pasteError ? root.tr(keyCatcher.search.pasteError) : (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (!root.store.screenshotTarget && root.store.focusError) || root.store.loadError || root.store.removalError || root.store.seenError) : "")
+            readonly property string errorText: keyCatcher.search.pasteError ? root.tr(keyCatcher.search.pasteError) : (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (!root.store.screenshotTarget && root.store.focusError) || root.store.loadError || root.store.removalError || root.store.seenError) : "") || root.persistenceWarning
+            text: errorText || (approvalHint.running ? root.tr("Check Notifications for an approval prompt. It may be on another monitor.") : "")
             visible: text !== ""
-            color: FoamyPalette.onSurface(FoamyPalette.error)
+            color: errorText ? FoamyPalette.onSurface(FoamyPalette.error) : FoamyPalette.mutedText
             font.family: root.fontFamily
             font.pixelSize: FoamyStyle.font.bodySmall
             wrapMode: Text.WordWrap
-            Accessible.role: Accessible.AlertMessage
+            Accessible.role: errorText ? Accessible.AlertMessage : Accessible.StaticText
           }
 
           // ------------------------------------------------------ list

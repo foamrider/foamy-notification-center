@@ -1,4 +1,4 @@
-// foamy-kit 0.18.1 8dcfc8720fe0a2299a6c9c901be2f85bc2f9ba92170697e477d716be9cb9e8cf — do not edit; change foamy-kit and run sync
+// foamy-kit 0.19.1 5da358da163adee765a4f8b403d3e4c04511658c3e91fb4ca62c8f0c2b367175 — do not edit; change foamy-kit and run sync
 import QtQuick
 
 // Click-away: a click on space that does nothing takes the keys from a
@@ -44,7 +44,7 @@ Item {
   function releaseKeys() {
     var window = root.Window.window
     var focused = window ? window.activeFocusItem : null
-    if (!(focused instanceof TextInput) && !(focused instanceof TextEdit))
+    if (!(focused instanceof TextInput) && !(focused instanceof TextEdit) && !(focused && "foamyNumberInput" in focused))
       return false
     var home = homeOf(focused)
     if (!home || home === focused)

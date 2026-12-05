@@ -1,4 +1,4 @@
-// foamy-kit 0.18.1 914a60f4a862a9bd4d474bc9bb1b6b3c2159c332208d500070c85240b94ce14e — do not edit; change foamy-kit and run sync
+// foamy-kit 0.19.1 6a13823d3e2b4fb178073decd85ef942dd959cc2ef1a6aecf84c4e1f2b32faad — do not edit; change foamy-kit and run sync
 import QtQuick
 import QtQuick.Controls as Controls
 import Quickshell.Io
@@ -6,12 +6,10 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// A single-line text field that never lets Qt read the clipboard itself.
+// A single-line text field with bounded keyboard, menu and pointer paste.
 //
-// Qt's TextField reads the whole clipboard on every change, so a huge or
-// hostile clipboard can stall the shell. Paste (Ctrl+V, the context menu,
-// middle-click) runs clipboard.sh instead: bounded to 16 KiB, NUL-free, one
-// line, 2 s deadline, and late results never overwrite newer typing. A
+// The field reads pastes through clipboard.sh: at most 16 KiB, NUL-free,
+// one line and a 2 s deadline. Late results cannot replace newer typing. A
 // middle button released while another button holds the pointer on the
 // field (a chord) pastes the same way, where the editor's last press was.
 // Not covered: an assistive client's own paste call (README, "Paste bounds").
@@ -613,8 +611,8 @@ Flickable {
     radius: root.cornerRadius
   }
 
-  // TextArea checks clipboard formats only. TextField reads the entire clipboard
-  // even on dataChanged, so intercepting its paste shortcut is not sufficient.
+  // TextArea also checks formats on older Qt versions whose TextInput
+  // inspected the payload when clipboard contents changed.
   Controls.TextArea.flickable: Controls.TextArea {
     id: editor
     objectName: "safeEditor"

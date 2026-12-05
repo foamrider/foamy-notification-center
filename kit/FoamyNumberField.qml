@@ -1,6 +1,7 @@
-// foamy-kit 0.18.1 cafaa5756e1f001328ddccb77202af8a4f308471dbb55532c44c23df6df67bf9 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.19.1 6f1b595f3288fb909ff6dd7e348bd3723c03b6b49deb31a03b6d6caf235b5264 — do not edit; change foamy-kit and run sync
 import QtQuick
 import QtQuick.Layouts
+import qs.Commons as Commons
 
 // A numeric settings field that never fights the setting it shows.
 //
@@ -60,15 +61,14 @@ Item {
   property real unitWidth: compact ? FoamyStyle.unitWidthCompact : FoamyStyle.unitWidth
   property bool reserveUnit: false
   property bool hasCursor: false
-  // The keys moved the cursor here (FoamyCursor.byKeys): the field's
-  // border in the accent (SafeTextField.cursorByKeys).
+  // The keys moved the cursor here (FoamyCursor.byKeys): show the accent border.
   property bool cursorByKeys: false
   property bool compact: false
   // Characters the compact field is sized for (digits, sign, decimal mark).
   property int compactDigits: Math.max(format(Math.abs(to)).length + (to < 0 ? 1 : 0), format(Math.abs(from)).length + (from < 0 ? 1 : 0), 1)
   readonly property real compactFieldWidth: Math.ceil(digitMetrics.advanceWidth * compactDigits) + FoamyStyle.controlPaddingX * 2 + FoamyStyle.borderWidth * 2 + FoamyStyle.gapSmall
   property string invalidText: FoamyI18n.t("Enter a number from %1 to %2", [FoamyI18n.number(from, decimals), FoamyI18n.number(to, decimals)])
-  property alias field: field
+  property alias field: numberInput
 
   readonly property bool editing: dirty
   readonly property string error: errorText
@@ -94,13 +94,16 @@ Item {
   function normalize(text) {
     var out = ""
     var s = String(text).trim()
+    var zero = Commons.I18n.zeroDigit.charCodeAt(0)
     for (var i = 0; i < s.length; i++) {
       var code = s.charCodeAt(i)
-      if (code >= 0x0660 && code <= 0x0669)
+      if (code >= zero && code <= zero + 9)
+        out += String(code - zero)
+      else if (code >= 0x0660 && code <= 0x0669)
         out += String(code - 0x0660)
       else if (code >= 0x06F0 && code <= 0x06F9)
         out += String(code - 0x06F0)
-      else if (s[i] === "," || s[i] === "٫")
+      else if (s[i] === Commons.I18n.decimal || s[i] === "," || s[i] === "٫")
         out += "."
       else if (s[i] === "−")
         out += "-"
@@ -125,7 +128,7 @@ Item {
 
   function show() {
     // the internal editor, never `value`
-    field.text = format(value)
+    numberInput.text = format(value)
     dirty = false
   }
 
@@ -145,13 +148,14 @@ Item {
   function cancelEdit() {
     show()
     errorText = ""
+    numberInput.pasteError = ""
   }
 
   // Returns true when the draft is settled (committed, unchanged or reverted).
   function commitEdit(revertInvalid) {
     if (!dirty)
       return true
-    var v = parse(field.text)
+    var v = parse(numberInput.text)
     if (isNaN(v)) {
       errorText = invalidText
       if (revertInvalid)
@@ -169,18 +173,18 @@ Item {
     // FoamyPrefsQueue refuses at once) then shows `value` again.
     dirty = false
     // shows the commit until `value` catches up
-    field.text = text
+    numberInput.text = text
     if (send)
       committed(v)
     return true
   }
 
   function step(direction) {
-    var current = parse(field.text)
+    var current = parse(numberInput.text)
     if (isNaN(current))
       current = value
     var next = Math.min(to, Math.max(from, current + direction * stepSize))
-    field.text = format(next)
+    numberInput.text = format(next)
     dirty = true
     errorText = ""
     lastCommitted = ""
@@ -206,7 +210,7 @@ Item {
     if (!dirty)
       show()
   }
-  // Hiding the field ends its edit (SafeTextField drops the focus), which
+  // Hiding the field ends its edit (the input drops focus), which
   // puts an invalid draft back. Its error was about text that is gone: a
   // field shown again (a settings page opened again) starts without it.
   onVisibleChanged: if (visible)
@@ -220,7 +224,7 @@ Item {
 
     TextMetrics {
       id: digitMetrics
-      font: field.font
+      font: numberInput.font
       text: "0"
     }
 
@@ -281,13 +285,30 @@ Item {
         Layout.fillWidth: true
       }
 
-      SafeTextField {
-        id: field
+      FoamyNumberInput {
+        id: numberInput
         Layout.fillWidth: !root.compact
         Layout.preferredWidth: root.compact ? root.compactFieldWidth : -1
         hasCursor: root.hasCursor
         cursorByKeys: root.cursorByKeys
-        translate: FoamyI18n.t
+        from: root.from
+        to: root.to
+        stepSize: root.stepSize
+        currentValue: {
+          const draft = root.parse(text)
+          return Number.isFinite(draft) ? draft : root.value
+        }
+        onSetNumber: function (number) {
+          if (Number(number.toFixed(root.decimals)) !== number)
+            return
+          text = root.format(number)
+          textEdited()
+          root.commitEdit(false)
+        }
+        onStepNumber: function (direction) {
+          root.step(direction)
+          root.commitEdit(false)
+        }
         maximumLength: root.compact ? Math.max(root.compactDigits, 1) + 2 : 24
         horizontalAlignment: root.compact ? Text.AlignRight : Text.AlignLeft
         Accessible.name: root.label
@@ -305,7 +326,7 @@ Item {
           root.pasteFailed(FoamyI18n.t(pasteError))
         }
         onAccepted: root.commitEdit(false)
-        onEditingFinished: if (!field.inputActiveFocus)
+        onEditingFinished: if (!numberInput.inputActiveFocus)
           root.commitEdit(true)
         onKeyPressed: function (event) {
           if (root.handleKey(event.key))
