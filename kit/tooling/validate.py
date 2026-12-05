@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# foamy-kit 0.17.3 824921f5001a1e69101a6dd998f21bee83fe155c3d1ad82aa376aef6d6fbebb4 — do not edit; change foamy-kit and run sync
+# foamy-kit 0.18.0 e83cd76752660325da37173f5cc840ad523be2979ff803be2c191c0502ba84fc — do not edit; change foamy-kit and run sync
 """The one validation command of foamy-kit and every Foamy plugin.
 
 Run it as `tests/validate.sh` (sync.sh writes that wrapper and this file into
@@ -427,9 +427,16 @@ def check_design_lint(repo):
 
 
 def host_shell():
-    shell = Path(
-        os.environ.get("FOAMY_HOST_45") or (Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "shell")
-    )
+    if test_root := os.environ.get("OMARCHY_TEST_ROOT"):
+        shell = Path(test_root) / "shell"
+    else:
+        shell = Path(
+            os.environ.get("FOAMY_HOST_45")
+            or os.environ.get("FOAMY_HOST_46")
+            or os.environ.get("OMARCHY_SHELL_PATH")
+            or (Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "shell")
+        )
+    shell = shell.absolute()
     return shell if (shell / "Commons").is_dir() else None
 
 
@@ -449,7 +456,9 @@ def check_qmllint(repo):
     qmllint = qt_tool("qmllint", repo, "needs the host's Qt 6 qmllint, Quickshell and the Omarchy shell (qs.*)")
     shell = host_shell()
     if shell is None:
-        raise Failure("the Omarchy shell (qs.* modules) was not found at /usr/share/omarchy/shell (set FOAMY_HOST_45)")
+        raise Failure(
+            "the Omarchy shell (qs.* modules) was not found (set OMARCHY_TEST_ROOT, FOAMY_HOST_45 or FOAMY_HOST_46)"
+        )
     with tempfile.TemporaryDirectory(prefix="foamy-qmllint-") as tmp:
         imports = Path(tmp) / "imports"
         imports.mkdir()
