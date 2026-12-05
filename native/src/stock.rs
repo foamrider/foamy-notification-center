@@ -24,6 +24,7 @@ use rustix::fs::{FileType, OFlags};
 use sha2::{Digest, Sha256};
 
 use crate::json::{self, Dialect, Num, Value};
+use crate::sender::{self, READ_DEADLINE};
 
 pub const LIMIT: u64 = 8 * 1024 * 1024;
 pub const ROW_LIMIT: usize = 128 * 1024;
@@ -143,32 +144,47 @@ fn fingerprint(row: &Value, encoded: &str) -> String {
     if let Value::Arr(items) = argv {
         paths.extend(items.into_iter().take(32));
     }
-    for name in paths {
-        let Value::Str(name) = name else {
-            continue;
-        };
-        let name = name.strip_prefix("file://").unwrap_or(&name);
-        if !name.starts_with('/') || name.chars().count() > 4096 || name.contains('\0') {
-            continue;
-        }
-        match std::fs::metadata(name) {
-            Ok(info) => {
-                let mtime = info.mtime() as i128 * 1_000_000_000 + info.mtime_nsec() as i128;
-                let ctime = info.ctime() as i128 * 1_000_000_000 + info.ctime_nsec() as i128;
-                digest.update(
-                    format!(
-                        "({}, {}, {}, {}, {})",
-                        info.dev(),
-                        info.ino(),
-                        info.size(),
-                        mtime,
-                        ctime
-                    )
-                    .as_bytes(),
-                );
+    let names: Vec<_> = paths
+        .into_iter()
+        .filter_map(|value| {
+            let Value::Str(name) = value else {
+                return None;
+            };
+            let name = name.strip_prefix("file://").unwrap_or(&name);
+            (name.starts_with('/') && name.chars().count() <= 4096 && !name.contains('\0'))
+                .then(|| name.to_owned())
+        })
+        .collect();
+    if !names.is_empty() {
+        // All sender paths of one row share the same metadata deadline.
+        let Some(complete) = sender::run(READ_DEADLINE, move || {
+            for name in names {
+                match std::fs::metadata(name) {
+                    Ok(info) => {
+                        let mtime =
+                            info.mtime() as i128 * 1_000_000_000 + info.mtime_nsec() as i128;
+                        let ctime =
+                            info.ctime() as i128 * 1_000_000_000 + info.ctime_nsec() as i128;
+                        digest.update(
+                            format!(
+                                "({}, {}, {}, {}, {})",
+                                info.dev(),
+                                info.ino(),
+                                info.size(),
+                                mtime,
+                                ctime
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    Err(_) => digest.update(b"missing"),
+                }
             }
-            Err(_) => digest.update(b"missing"),
-        }
+            digest
+        }) else {
+            return String::new();
+        };
+        digest = complete;
     }
     let mut out = String::with_capacity(64);
     for byte in digest.finalize() {
@@ -263,7 +279,8 @@ pub fn changed_rows(source: &Path, archive: &Path) -> Result<Vec<String>, Unread
             .map_or((Value::Null, Value::Null), |(_, h, t)| {
                 (h.clone(), t.clone())
             });
-        if old_hash.as_str() == Some(hash.as_str()) {
+        // A busy sender worker leaves no complete fingerprint to compare.
+        if !hash.is_empty() && old_hash.as_str() == Some(hash.as_str()) {
             continue;
         }
         let mut out = object.clone();

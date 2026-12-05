@@ -427,8 +427,11 @@ ShellRoot {
         // A typed popup number saves through Foamy Notifications' endpoint.
         var row = control("popups-normalTimeoutSec"), duration = row.field
         tryVerify(function() { return !panel.popupSettingsLoading && row.enabled }, roundTrip)
-        duration.focusInput(); tryCompare(duration, "inputActiveFocus", true, roundTrip); keyClick(Qt.Key_A, Qt.ControlModifier)
-        keyClick(Qt.Key_1); keyClick(Qt.Key_2); keyClick(Qt.Key_Return)
+        duration.focusInput()
+        tryVerify(function() { return duration.inputActiveFocus && duration.Window.active }, roundTrip, "the number field owns keyboard input")
+        keyClick(Qt.Key_A, Qt.ControlModifier); keyClick(Qt.Key_1); keyClick(Qt.Key_2)
+        tryCompare(duration, "text", "12", roundTrip, "the typed timeout before saving")
+        keyClick(Qt.Key_Return)
         tryVerify(function() { return panel.popupSettings.normalTimeoutSec === 12 && root.config.plugins[0].normalTimeoutSec === 12 }, roundTrip)
         tryVerify(function() { return !panel.popupSettingsLoading && row.enabled }, roundTrip)
         // The field shows the value read back after a save from elsewhere.

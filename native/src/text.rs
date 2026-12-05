@@ -478,17 +478,16 @@ fn local_time(seconds: i64, nanos: i64) -> String {
     )
 }
 
-/// `stat -Lc '%d:%i:%s:%y:%z'` of a path, with its newline, or None.
-pub fn stat_line(path: &str) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(format!(
+/// `stat -Lc '%d:%i:%s:%y:%z'` of the sender metadata, with its newline.
+pub fn stat_line(meta: &std::fs::Metadata) -> String {
+    format!(
         "{}:{}:{}:{}:{}\n",
         meta.dev(),
         meta.ino(),
         meta.size(),
         local_time(meta.mtime(), meta.mtime_nsec()),
         local_time(meta.ctime(), meta.ctime_nsec())
-    ))
+    )
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Omasnap 1.25 calls this through its capture-local PATH. Only change the
+# Omasnap 1.25 and 1.27 call this through its capture-local PATH. Only change the
 # saved-image arguments. Keep the localized text, recent ID and action order.
 # Another layout that names the hidden export directory never reaches the
 # sender: its one export is published and announced without actions.

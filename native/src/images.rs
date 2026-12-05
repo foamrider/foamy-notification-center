@@ -12,8 +12,6 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use foamy_helper::child::Bounded;
@@ -21,11 +19,11 @@ use foamy_helper::fs::{ensure_private_dir, read_file_limited, write_atomic};
 use foamy_helper::process::Resource;
 use rustix::fs::OFlags;
 
+use crate::sender::{self, READ_DEADLINE, SenderFiles};
 use crate::text;
 
 /// Largest sender file and largest converted PNG.
 pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
-const READ_DEADLINE: Duration = Duration::from_secs(5);
 const MIME_DEADLINE: Duration = Duration::from_secs(2);
 const CONVERT_DEADLINE: Duration = Duration::from_secs(5);
 /// Time allowed to read the original for a click.
@@ -39,63 +37,85 @@ pub struct Images<'a> {
     pub dir: &'a str,
     /// The plugin's `bin/`, which holds `policy.xml`.
     pub policy_dir: &'a str,
+    pub sender: SenderFiles,
 }
 
-/// `[[ -f path ]]`: a regular file, following symlinks.
-fn regular(path: &str) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file())
-}
-
-/// Reads at most `limit` bytes of a regular file (symlinks followed, as
-/// `head` did, unless `flags` holds NOFOLLOW; FIFOs and devices refused
-/// instead of blocking), within the deadline. A read that does not finish in
-/// time is abandoned.
-fn read_sender(path: &str, limit: u64, flags: OFlags, deadline: Duration) -> Option<Vec<u8>> {
-    read_regular_file(path, limit, flags, deadline, false).map(|(bytes, _)| bytes)
-}
-
-/// [`read_sender`]; with `one_link`, a file with more than one hard link is
-/// refused too.
+/// Open and check the descriptor in the sender worker. Ingestion follows links;
+/// checking a clicked original also requires NOFOLLOW and a single hard link.
 fn read_regular_file(
     path: &str,
     limit: u64,
     flags: OFlags,
-    deadline: Duration,
     one_link: bool,
-) -> Option<(Vec<u8>, Metadata)> {
-    let (send, receive) = mpsc::channel();
-    let path = path.to_string();
-    thread::spawn(move || {
-        let read = || -> std::io::Result<(Vec<u8>, Metadata)> {
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags((flags | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
-                .open(&path)?;
-            let stat = file.metadata()?;
-            if !stat.is_file() || (one_link && stat.nlink() != 1) {
-                return Err(std::io::ErrorKind::InvalidInput.into());
-            }
-            let mut data = Vec::new();
-            file.take(limit).read_to_end(&mut data)?;
-            Ok((data, stat))
-        };
-        let _ = send.send(read());
-    });
-    receive.recv_timeout(deadline).ok()?.ok()
+) -> io::Result<(Vec<u8>, Metadata)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((flags | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
+        .open(path)?;
+    let stat = file.metadata()?;
+    if !stat.is_file() || (one_link && stat.nlink() != 1) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut data = Vec::new();
+    file.take(limit).read_to_end(&mut data)?;
+    Ok((data, stat))
 }
 
-/// Verified bytes and identity of the same open picture: a regular file
-/// that is not a symbolic link and has no other hard link (which could name
-/// an archived copy outside the store), within the size bound ingest reads.
-pub fn verified_original(path: &str, digest: &str) -> Option<(Vec<u8>, Metadata)> {
-    read_regular_file(
-        path,
-        MAX_IMAGE_BYTES + 1,
-        OFlags::NOFOLLOW,
-        CHECK_DEADLINE,
-        true,
-    )
-    .filter(|(bytes, _)| bytes.len() as u64 <= MAX_IMAGE_BYTES && text::sha256_hex(bytes) == digest)
+/// An original a viewer or editor opens exactly as named: absolute, a
+/// picture name without control characters (C1 too) or U+FFFD (which
+/// the opener refuses: it is what jq reads from bytes that are not
+/// UTF-8), no `.` or `..`
+/// component (viewers collapse `link/..` by name, the kernel through the
+/// link) and no empty one (Qt reads `//host/…` as a host and `///…` as
+/// no file), outside this store, whose copies an editor must not change,
+/// and not through `/proc` or `/dev` (`/proc/self/cwd/…`, `/dev/fd/…`
+/// name another file in each process), also by a link to them: no
+/// leading part of the path resolves into either.
+fn plain_original(store: &Path, file: &str) -> bool {
+    let process_relative = |path: &Path| path.starts_with("/proc") || path.starts_with("/dev");
+    file.starts_with('/')
+        && !file
+            .chars()
+            .any(|c| c.is_control() || c == char::REPLACEMENT_CHARACTER)
+        && !file[1..]
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        && text::preview_path(file)
+        && !Path::new(file).ancestors().any(|part| {
+            process_relative(part)
+                || fs::canonicalize(part).is_ok_and(|real| process_relative(&real))
+        })
+        && fs::canonicalize(file).is_ok_and(|real| !real.starts_with(store))
+}
+
+/// All sender path checks and the bounded read share the click deadline.
+pub fn verified_original(
+    store: &Path,
+    file: String,
+    digest: &str,
+) -> Option<(String, Vec<u8>, Metadata)> {
+    if digest.len() != 64 {
+        return None;
+    }
+    let store = store.to_owned();
+    let (real, bytes, metadata) = sender::run(CHECK_DEADLINE, move || {
+        if !fs::symlink_metadata(&file).ok()?.is_file() || !plain_original(&store, &file) {
+            return None;
+        }
+        let real = fs::canonicalize(file)
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok()?;
+        if !plain_original(&store, &real) {
+            return None;
+        }
+        let (bytes, metadata) =
+            read_regular_file(&real, MAX_IMAGE_BYTES + 1, OFlags::NOFOLLOW, true).ok()?;
+        Some((real, bytes, metadata))
+    })??;
+    (bytes.len() as u64 <= MAX_IMAGE_BYTES && text::sha256_hex(&bytes) == digest)
+        .then_some((real, bytes, metadata))
 }
 
 fn write_private(path: &str, data: &[u8]) -> std::io::Result<()> {
@@ -348,12 +368,62 @@ pub fn editor_file(
     Ok(input)
 }
 
+/// ImageMagick's PNG coder accepts bytes after IEND and can ignore APNG frames.
+/// Check the single-image envelope so every published pixel belongs to the decode.
+fn single_png(bytes: &[u8]) -> bool {
+    let Some(mut chunks) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
+        return false;
+    };
+    while let Some((header, rest)) = chunks.split_first_chunk::<8>() {
+        let size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        match &header[4..] {
+            b"IEND" => return size == 0 && rest == b"\xaeB`\x82",
+            b"acTL" | b"fcTL" | b"fdAT" => return false,
+            _ => (),
+        }
+        // Skip the chunk payload and CRC. The decoder checks the image data.
+        let Some(next) = rest.get(size + 4..) else {
+            return false;
+        };
+        chunks = next;
+    }
+    false
+}
+
+pub fn valid_edit_export(policy_dir: &Path, bytes: &[u8]) -> bool {
+    if !single_png(bytes) {
+        return false;
+    }
+    // ImageMagick spools PNG stdin to a temporary file, including large editor exports.
+    let Some(command) = Images::decoder(
+        policy_dir,
+        large_screenshot(bytes),
+        FILE_SIZE.max(bytes.len() as u64),
+    ) else {
+        return false;
+    };
+    // Sampling forces a pixel decode while keeping the validation output small.
+    // Some libpng warnings reach stderr even when ImageMagick exits successfully.
+    command
+        .args([
+            "-regard-warnings",
+            "PNG:-",
+            "-sample",
+            "1x1!",
+            "-strip",
+            "PNG:-",
+        ])
+        .stdin(bytes)
+        .max_output(4096)
+        .run()
+        .is_ok_and(|out| out.success() && out.stderr.is_empty() && !out.stdout.is_empty())
+}
+
 impl Images<'_> {
-    fn decoder(&self, large_png: bool) -> Option<Bounded> {
+    fn decoder(base: &Path, large_png: bool, file_limit: u64) -> Option<Bounded> {
         if !which("magick") {
             return None;
         }
-        let base = Path::new(self.policy_dir);
         File::open(base.join("policy.xml")).ok()?;
         let mut command = Bounded::new("magick");
         if large_png {
@@ -380,7 +450,7 @@ impl Images<'_> {
                 .timeout(CONVERT_DEADLINE)
                 .rlimit(Resource::Core, 0)
                 .rlimit(Resource::As, ADDRESS_SPACE)
-                .rlimit(Resource::Fsize, FILE_SIZE),
+                .rlimit(Resource::Fsize, file_limit),
         )
     }
 
@@ -403,9 +473,11 @@ impl Images<'_> {
             raster_coder(kind.stdout_lossy().trim())?
         };
         let large_png = !cached && coder == "PNG" && large_screenshot(&bytes);
-        let mut command =
-            self.decoder(large_png)?
-                .args([&format!("{coder}:-[0]"), "-auto-orient", "-strip"]);
+        let mut command = Self::decoder(Path::new(self.policy_dir), large_png, FILE_SIZE)?.args([
+            &format!("{coder}:-[0]"),
+            "-auto-orient",
+            "-strip",
+        ]);
         if large_png {
             // Re-encode with the decoded bit depth and color type. Choosing a
             // palette or adding an alpha channel requires another full-size cache.
@@ -422,7 +494,7 @@ impl Images<'_> {
 
     /// `resize_preview`: converts `source` (a private copy) into the PNG `dest`.
     fn convert(&self, coder: &str, source: &str, dest: &str, large_png: bool) -> bool {
-        let Some(command) = self.decoder(large_png) else {
+        let Some(command) = Self::decoder(Path::new(self.policy_dir), large_png, FILE_SIZE) else {
             return false;
         };
         let output = format!("PNG:{dest}");
@@ -477,17 +549,30 @@ impl Images<'_> {
     /// read and converted; both "" when the image is not accepted.
     pub fn accept(&self, source: &str, key: &str, slot: &str) -> (String, String, String) {
         let source = text::sender_path(source);
-        if !regular(&source) {
-            return (String::new(), String::new(), String::new());
-        }
+        let bytes = self.sender.read(READ_DEADLINE, move || {
+            // Keep the pre-open check for special files and check the opened descriptor too.
+            if !fs::metadata(&source).is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            Some(read_regular_file(
+                &source,
+                MAX_IMAGE_BYTES + 1,
+                OFlags::empty(),
+                false,
+            ))
+        });
+        let Some(Some(bytes)) = bytes else {
+            return Default::default();
+        };
         let dest = format!("{}/{key}-{slot}.png", self.dir);
         let temp = format!("{dest}.tmp");
         let resized = format!("{dest}.resized");
         let mut digest = String::new();
         let mut large_png = false;
-        let copied = read_sender(&source, MAX_IMAGE_BYTES + 1, OFlags::empty(), READ_DEADLINE)
-            .filter(|data| data.len() as u64 <= MAX_IMAGE_BYTES)
-            .is_some_and(|data| {
+        let copied = bytes
+            .ok()
+            .filter(|(data, _)| data.len() as u64 <= MAX_IMAGE_BYTES)
+            .is_some_and(|(data, _)| {
                 large_png = slot == "preview" && large_screenshot(&data);
                 digest = text::sha256_hex(&data);
                 write_private(&temp, &data).is_ok()

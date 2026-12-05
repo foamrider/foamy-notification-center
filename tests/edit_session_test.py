@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -16,23 +17,68 @@ from favicon_test import helper_prefix, png
 PLUGIN = Path(__file__).resolve().parents[1]
 
 
-# Two valid PNG exports with distinct metadata and hashes.
+def png_chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+
 def with_text(accepted, value):
-    data = b"Comment\0" + value
-    chunk = b"tEXt" + data
-    return accepted[:-12] + struct.pack(">I", len(data)) + chunk + struct.pack(">I", zlib.crc32(chunk)) + accepted[-12:]
+    return accepted[:-12] + png_chunk(b"tEXt", b"Comment\0" + value) + accepted[-12:]
 
 
-def finish(store, image, *args):
+def rgb_png(width, height, compression):
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    pixels = zlib.compress(bytes((1 + 3 * width) * height), level=compression)
+    return b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header) + png_chunk(b"IDAT", pixels) + png_chunk(b"IEND", b"")
+
+
+def finish(store, image, *args, path=None):
     run = subprocess.run(
         [*helper_prefix(), "finish-edit", image, "omasnap", "0", *args],
-        env={**os.environ, "NC_STORE": str(store)},
+        env={**os.environ, "NC_STORE": str(store), "PATH": os.environ["PATH"] if path is None else path},
         capture_output=True,
         text=True,
         timeout=6,
         check=True,
     )
     return json.loads(run.stdout)
+
+
+def prepare_session(store, original, edited, session_name):
+    session = store / "opened-images" / session_name
+    session.mkdir(parents=True, mode=0o700)
+    output = store / "recovered-edits" / session.name / "output"
+    output.mkdir(mode=0o700, parents=True)
+    image = session / "input.png"
+    accepted = original.read_bytes()
+    image.write_bytes(accepted)
+    render = output / "save.png"
+    render.write_bytes(edited)
+    meta = original.stat()
+    opened = image.stat()
+    (session / "edit.json").write_text(
+        json.dumps(
+            {
+                "path": str(original),
+                "sha256": hashlib.sha256(accepted).hexdigest(),
+                "dev": meta.st_dev,
+                "ino": meta.st_ino,
+                "ctime": meta.st_ctime_ns // 1000000000,
+                "ctimeNsec": meta.st_ctime_ns % 1000000000,
+                "inputVersion": f"{opened.st_dev}:{opened.st_ino}:{opened.st_ctime_ns // 1000000000}:{opened.st_ctime_ns % 1000000000}",
+            }
+        )
+    )
+
+    return image, render
+
+
+def prepare_export(base, accepted, edited, *, in_store=False):
+    store = base / "store"
+    store.mkdir(mode=0o700)
+    original = (store if in_store else base) / "old capture <1>.png"
+    original.write_bytes(accepted)
+    image, render = prepare_session(store, original, edited, "123-456")
+    return store, image, original, render
 
 
 class EditSessionTests(unittest.TestCase):
@@ -108,41 +154,39 @@ class EditSessionTests(unittest.TestCase):
                 self.assertIn("/home/fixture/old <file>.png", args)
                 self.assertEqual((root / "finish").read_text().splitlines()[-2:], [choice, token])
 
+    def test_unusable_export_keeps_the_original_and_reports_the_export_for_recovery(self):
+        original_png = png()
+        # These containers have a valid IHDR and IEND. The 2x2 image has only
+        # one pixel, and a second IEND follows the end of the other image.
+        warning = bytearray(with_text(original_png, b"edit"))
+        warning[-13] ^= 1  # CRC of tEXt: some decoders return pixels with a warning.
+        for label, edited in (
+            ("short scanlines", png(2, 2)),
+            ("trailing chunk", original_png + original_png[-12:]),
+            ("bad metadata CRC", warning),
+            ("animation", original_png[:33] + png_chunk(b"acTL", struct.pack(">II", 1, 0)) + original_png[33:]),
+            ("outside decoder limits", rgb_png(8193, 1, 9)),
+            ("decoder unavailable", original_png),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                store, image, original, render = prepare_export(base, original_png, edited)
+                result = finish(store, image, path=str(base) if label == "decoder unavailable" else None)
+                self.assertEqual(result.get("kept"), str(render), result)
+                self.assertEqual(render.read_bytes(), edited)
+                self.assertEqual(original.read_bytes(), original_png)
+                self.assertFalse(list(base.glob("Screenshot-before-edit-*.png")))
+
     def test_older_screenshot_needs_confirmation_for_the_opened_file_and_edit(self):
         for decision in ("replace", "keep", "changed-original", "changed-edit", "occupied-backup", "store-alias"):
             with self.subTest(decision=decision), tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
-                store = base / "store"
-                session = store / "opened-images" / "123-456"
-                session.mkdir(parents=True, mode=0o700)
-                output = store / "recovered-edits" / session.name / "output"
-                output.mkdir(mode=0o700, parents=True)
-                image = session / "input.png"
-                original = (store if decision == "store-alias" else base) / "old capture <1>.png"
                 accepted = png()
-
                 edited = with_text(accepted, b"edit")
                 later = with_text(accepted, b"later")
-                original.write_bytes(accepted)
-                image.write_bytes(accepted)
-                render = output / "save.png"
-                render.write_bytes(edited)
-                meta = original.stat()
-                opened = image.stat()
-                (session / "edit.json").write_text(
-                    json.dumps(
-                        {
-                            "path": str(original),
-                            "sha256": hashlib.sha256(accepted).hexdigest(),
-                            "dev": meta.st_dev,
-                            "ino": meta.st_ino,
-                            "ctime": meta.st_ctime_ns // 1000000000,
-                            "ctimeNsec": meta.st_ctime_ns % 1000000000,
-                            "inputVersion": f"{opened.st_dev}:{opened.st_ino}:{opened.st_ctime_ns // 1000000000}:{opened.st_ctime_ns % 1000000000}",
-                        }
-                    )
+                store, image, original, render = prepare_export(
+                    base, accepted, edited, in_store=decision == "store-alias"
                 )
-
                 if decision == "store-alias":
                     alias = base / "state-link"
                     alias.symlink_to(store, target_is_directory=True)
@@ -152,6 +196,11 @@ class EditSessionTests(unittest.TestCase):
                     self.assertEqual(original.read_bytes(), accepted)
                     continue
                 question = finish(store, image)
+                if shutil.which("magick") is None:
+                    self.assertEqual(question.get("kept"), str(render), question)
+                    self.assertEqual(original.read_bytes(), accepted)
+                    self.assertEqual(render.read_bytes(), edited)
+                    continue
                 self.assertEqual(question.get("confirm"), str(original), question)
                 self.assertEqual(original.read_bytes(), accepted)
                 self.assertEqual(render.read_bytes(), edited)
@@ -182,6 +231,22 @@ class EditSessionTests(unittest.TestCase):
                     if decision == "occupied-backup":
                         self.assertEqual(collision.read_bytes(), later)
                         self.assertNotIn(str(collision), result.get("recovery", []))
+
+    def test_valid_large_export_can_replace_the_confirmed_screenshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # A 12 MiB PNG needs more spool space than a 5 MiB sender image.
+            accepted = png()
+            edited = rgb_png(4096, 1024, 0)
+            store, image, original, render = prepare_export(Path(tmp), accepted, edited)
+            question = finish(store, image)
+            if shutil.which("magick") is None:
+                self.assertEqual(question.get("kept"), str(render), question)
+                self.assertEqual(original.read_bytes(), accepted)
+                return
+            result = finish(store, image, "replace", question["token"])
+            self.assertTrue(result.get("saved"), result)
+            self.assertEqual(original.read_bytes(), edited)
+            self.assertEqual(Path(result["previous"]).read_bytes(), accepted)
 
     def test_multiple_exports_are_kept_and_an_oversized_batch_stays_recoverable(self):
         for count in (2, 65):

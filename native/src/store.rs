@@ -319,6 +319,7 @@ impl Store {
         Images {
             dir: &self.images,
             policy_dir: &self.policy_dir,
+            sender: Default::default(),
         }
     }
 
@@ -1032,6 +1033,10 @@ impl Store {
                     let source =
                         text::cmdsub(&json::jq_raw(&value.field(slot)?.or(Value::str(""))));
                     slots[i] = images.archive(&source, &key, slot);
+                    // Keep legacy rows and files together until the sender read can finish.
+                    if images.sender.incomplete() {
+                        return Err(Bad);
+                    }
                 }
             }
             let Value::Obj(mut object) = value.clone() else {
@@ -1377,21 +1382,7 @@ impl Store {
             });
         };
         let (file, digest) = (string("file"), string("fileDigest"));
-        // The sender's name is plain and its last part no link; the canonical
-        // path is plain too, and its bytes are the ones accepted.
-        let real = fs::symlink_metadata(&file)
-            .is_ok_and(|m| m.file_type().is_file())
-            .then(|| fs::canonicalize(&file).ok())
-            .flatten()
-            .and_then(|real| real.into_os_string().into_string().ok());
-        let verified = real
-            .filter(|real| {
-                digest.len() == 64 && self.plain_original(&file) && self.plain_original(real)
-            })
-            .and_then(|real| {
-                crate::images::verified_original(&real, &digest)
-                    .map(|(bytes, metadata)| (real, bytes, metadata))
-            });
+        let verified = crate::images::verified_original(&store, file, &digest);
         let matched_original = verified.is_some();
         if let Some((real, bytes, metadata)) = verified
             && let Some(png) = self.images().normalize_click(bytes, false)
@@ -1456,35 +1447,6 @@ impl Store {
             }
             _ => Ok((false, true)),
         }
-    }
-
-    /// An original a viewer or editor opens exactly as named: absolute, a
-    /// picture name without control characters (C1 too) or U+FFFD (which
-    /// the opener refuses: it is what jq reads from bytes that are not
-    /// UTF-8), no `.` or `..`
-    /// component (viewers collapse `link/..` by name, the kernel through the
-    /// link) and no empty one (Qt reads `//host/…` as a host and `///…` as
-    /// no file), outside this store, whose copies an editor must not change,
-    /// and not through `/proc` or `/dev` (`/proc/self/cwd/…`, `/dev/fd/…`
-    /// name another file in each process), also by a link to them: no
-    /// leading part of the path resolves into either.
-    fn plain_original(&self, file: &str) -> bool {
-        let process_relative = |path: &Path| path.starts_with("/proc") || path.starts_with("/dev");
-        file.starts_with('/')
-            && !file
-                .chars()
-                .any(|c| c.is_control() || c == char::REPLACEMENT_CHARACTER)
-            && !file[1..]
-                .split('/')
-                .any(|part| part.is_empty() || part == "." || part == "..")
-            && text::preview_path(file)
-            && !Path::new(file).ancestors().any(|part| {
-                process_relative(part)
-                    || fs::canonicalize(part).is_ok_and(|real| process_relative(&real))
-            })
-            && fs::canonicalize(&self.dir).is_ok_and(|store| {
-                fs::canonicalize(file).is_ok_and(|real| !real.starts_with(store))
-            })
     }
 
     /// The first archive row whose key is `key`, read one line at a time;

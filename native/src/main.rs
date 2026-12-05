@@ -158,6 +158,7 @@ mod json;
 mod open_cache;
 mod replace_screenshot;
 mod save_back;
+mod sender;
 mod stock;
 mod store;
 mod text;
@@ -304,6 +305,7 @@ fn run(args: Vec<String>, umask: u32) -> ExitCode {
                 std::path::Path::new(input),
                 editor == "omasnap" && status == "0",
                 decision,
+                std::path::Path::new(&store.policy_dir),
             ) {
                 Ok(outcome) => print_line(&outcome.reply()),
                 Err(_) => fail("Could not finish the screenshot edit. Its files have been kept."),

@@ -15,6 +15,9 @@ import tempfile
 import unittest
 import urllib.parse
 
+from edit_session_test import finish, prepare_session, rgb_png
+from favicon_test import png
+
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = "foamy-notification-center-helper"
 
@@ -87,7 +90,7 @@ class CaptureHookTest(unittest.TestCase):
             self.assertFalse(stage.exists())
             stage.mkdir(mode=0o700)
             file = stage / "browser & editor.png"
-            data = b"\x89PNG\r\n\x1a\nsynthetic"
+            data = png()
             file.write_bytes(data)
             occupied = output / file.name
             occupied.write_bytes(b"previous capture")
@@ -99,6 +102,24 @@ class CaptureHookTest(unittest.TestCase):
             self.assertEqual(occupied.read_bytes(), b"previous capture")
             self.assertIn(hashlib.sha256(data).hexdigest(), ledger, "receipt must exist when the sender runs")
             self.assertFalse(stage.exists())
+
+            # The real hook issued the receipt. A damaged Save leaves it usable,
+            # and each successful Save renews it for the next editor session.
+            original = Path(public)
+            for index, edited in enumerate((png(2, 2), rgb_png(2, 2, 9), rgb_png(3, 1, 9))):
+                accepted = original.read_bytes()
+                image, render = prepare_session(state, original, edited, f"123-{index}")
+                result = finish(state, image)
+                if index == 0 or shutil.which("magick") is None:
+                    self.assertEqual(original.read_bytes(), accepted, "unvalidated export replaced the screenshot")
+                    self.assertEqual(result.get("kept"), str(render), result)
+                    self.assertEqual(render.read_bytes(), edited)
+                else:
+                    self.assertTrue(result.get("saved"), result)
+                    self.assertIs(result["receiptWarning"], False)
+                    self.assertEqual(original.read_bytes(), edited)
+                    self.assertEqual(Path(result["previous"]).read_bytes(), accepted)
+                    self.assertEqual(Path(result["kept"]).read_bytes(), edited)
 
     def test_interrupted_hook_reports_only_the_matching_capture_without_actions(self):
         with tempfile.TemporaryDirectory() as tmp:

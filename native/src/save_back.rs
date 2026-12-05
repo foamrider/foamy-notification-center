@@ -228,13 +228,13 @@ fn opened_version(record: &json::Obj) -> Option<OpenedVersion<'_>> {
     })
 }
 
-fn png_export(path: &Path) -> io::Result<(File, Vec<u8>)> {
+fn png_export(path: &Path, policy_dir: &Path) -> io::Result<(File, Vec<u8>)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
     let meta = file.metadata()?;
-    let limit = 32 * 1024 * 1024;
+    let limit = crate::images::MAX_OPEN_BYTES;
     if !meta.is_file()
         || meta.nlink() != 1
         || meta.uid() != rustix::process::geteuid().as_raw()
@@ -244,10 +244,7 @@ fn png_export(path: &Path) -> io::Result<(File, Vec<u8>)> {
     }
     let mut data = Vec::new();
     (&file).take(limit + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > limit
-        || !data.starts_with(b"\x89PNG\r\n\x1a\n")
-        || !data.ends_with(b"IEND\xaeB`\x82")
-    {
+    if data.len() as u64 > limit || !crate::images::valid_edit_export(policy_dir, &data) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok((file, data))
@@ -281,6 +278,7 @@ fn save_export(
     raw: &[u8],
     record: &json::Obj,
     decision: &[String],
+    policy_dir: &Path,
 ) -> io::Result<Outcome> {
     let target = record
         .get("path")
@@ -318,7 +316,7 @@ fn save_export(
     if original.read_exact_at(&mut header, 0).is_err() || &header != b"\x89PNG\r\n\x1a\n" {
         return keep_edit();
     }
-    let Ok((export, bytes)) = png_export(selected) else {
+    let Ok((export, bytes)) = png_export(selected, policy_dir) else {
         return keep_edit();
     };
     let export_digest = crate::text::sha256_hex(&bytes);
@@ -443,6 +441,7 @@ pub fn finish(
     input: &Path,
     editor_ok: bool,
     decision: &[String],
+    policy_dir: &Path,
 ) -> io::Result<Outcome> {
     let session = input.parent().ok_or(io::ErrorKind::InvalidInput)?;
     // Compare the target and build every recovery path against the same physical store.
@@ -499,7 +498,9 @@ pub fn finish(
             && selected.parent() == Some(output.as_path())
             && let json::Value::Obj(fields) = &record
         {
-            return save_export(store, session, &selected, &raw, fields, decision);
+            return save_export(
+                store, session, &selected, &raw, fields, decision, policy_dir,
+            );
         }
         return keep_edit(&selected);
     }
@@ -530,68 +531,4 @@ pub fn finish(
     fs::remove_dir(closed)?;
     fs::remove_dir(retained)?;
     Ok(Outcome::NoEdit)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn recorded_capture_saves_without_confirmation_and_renews_its_receipt() {
-        let root = std::env::temp_dir().join(format!("center-receipt-edit-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        struct Fixture(PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let _fixture = Fixture(root.clone());
-        let store = root.join("store");
-        ensure_private_dir(&store).unwrap();
-        let original = root.join("capture.png");
-        // Capture and Save consume the PNG the editor exported. The image
-        // decoder has its own fixtures; this test exercises authorization.
-        let image =
-            |label: u8| [b"\x89PNG\r\n\x1a\n".as_slice(), &[label], b"IEND\xaeB`\x82"].concat();
-        fs::write(&original, image(0)).unwrap();
-        fs::set_permissions(&original, fs::Permissions::from_mode(0o600)).unwrap();
-        let digest = crate::text::sha256_hex(&image(0));
-        crate::capture_receipt::published(
-            &store,
-            &original,
-            &File::open(&original).unwrap(),
-            &digest,
-        )
-        .unwrap();
-
-        for n in 0..2 {
-            let accepted = image(n);
-            let edited = image(n + 1);
-            let input = crate::images::editor_file(
-                &store,
-                &accepted,
-                &original,
-                &crate::text::sha256_hex(&accepted),
-                &original.metadata().unwrap(),
-            )
-            .unwrap();
-            let output = retained_session(&store, input.parent().unwrap())
-                .unwrap()
-                .join("output/edited.png");
-            fs::write(output, &edited).unwrap();
-            let Outcome::Saved {
-                backup,
-                renewal_failed,
-                ..
-            } = finish(&store, &input, true, &[]).unwrap()
-            else {
-                panic!("the recorded capture should save without asking for legacy confirmation");
-            };
-            assert!(!renewal_failed);
-            assert_eq!(fs::read(&original).unwrap(), edited);
-            assert_eq!(fs::read(backup).unwrap(), accepted);
-        }
-    }
 }

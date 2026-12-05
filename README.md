@@ -6,7 +6,7 @@ Notification history with app stacks, search, and do not disturb.
 
 ## Install
 
-Requires Omarchy 4.5 with stock notifications or Foamy Notifications enabled, `jq`, `wl-paste`, and GNU `timeout`, plus
+Requires Omarchy 4.5 or 4.6 with stock notifications or Foamy Notifications enabled, `jq`, `wl-paste`, and GNU `timeout`, plus
 `inotify-tools`. The archive and the website favicon lookup are a bundled helper
 (`bin/x86_64`, `bin/aarch64`, built from `native/`); it needs no Python or Rust.
 On other CPUs the center shows that the helper isn't available.
@@ -234,8 +234,13 @@ cached preview leaves its notification in history.
 
 You can switch between Omasnap's overlay and window with **W** and keep
 editing. When you press **Save**, Center checks the original's SHA-256
-and filesystem identity again. A matching capture receipt lets Center
-update that file automatically. For an older screenshot, a dialog shows
+and filesystem identity again. It fully decodes the editor's single PNG
+(up to 32 MiB) under the same image limits before publishing those exact
+bytes. If the export is damaged or the decoder cannot finish, Center keeps
+the export separately and leaves the original at its path.
+
+A matching capture receipt lets Center update that file automatically.
+For an older screenshot, a dialog shows
 the full destination. Choose **Replace file** to update it or **Keep edited
 copy** to save separately. Closing the dialog, or running without Zenity,
 also keeps the edit separately. Copying to the clipboard or cancelling
@@ -369,7 +374,7 @@ limits and text-only fallback remain in place.
 
 To let Center save an edited screenshot to its original location, bind the
 ordinary screenshot shortcuts to the plugin's `bin/capture-screenshot`.
-This entry starts Omasnap 1.25 with Omarchy's normal `--notify` option. It
+This entry starts Omasnap with Omarchy's normal `--notify` option. The hook accepts the saved-image notification arguments used by Omasnap 1.25 and 1.27. It
 uses `OMASNAP_SCREENSHOT_DIR` or, when unset, `OMARCHY_SCREENSHOT_DIR`.
 An absolute output directory owned by the user and writable only by the user
 enables recording. It must be on ext2/3/4, Btrfs, XFS, tmpfs or F2FS, which
