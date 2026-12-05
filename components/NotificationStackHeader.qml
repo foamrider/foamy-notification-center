@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import qs.Commons
 import qs.Commons as Commons
+import qs.Ui as Ui
 // Not "Translations": 4.5 qs.Commons has a Translations type, and the clash breaks loading.
 import "../Translations.js" as CenterText
 import "../kit"
@@ -26,7 +27,7 @@ Item {
   // panel decides whether it moved (see Panel.pointerHovered).
   signal pointerHovered(point scenePosition)
 
-  implicitHeight: Math.max(Style.space(root.compact ? 32 : 44), labels.implicitHeight + Style.space(root.compact ? 8 : 20))
+  implicitHeight: Math.max(avatar.height, labels.implicitHeight, metadata.implicitHeight, dismiss.height) + Style.space(root.compact ? 8 : 20)
   readonly property bool expandable: group.entries.length > 1
   readonly property string storeImages: "file://" + (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy-notification-center/images/"
   readonly property string iconSource: {
@@ -65,7 +66,7 @@ Item {
   MouseArea {
     id: headingMouse
     anchors.fill: parent
-    anchors.rightMargin: dismiss.width + Style.space(8)
+    anchors.rightMargin: dismiss.width + dismiss.anchors.rightMargin
     cursorShape: root.expandable ? Qt.PointingHandCursor : Qt.ArrowCursor
     onClicked: {
       root.pointerUsed()
@@ -76,7 +77,7 @@ Item {
   Item {
     id: avatar
     anchors.left: parent.left
-    anchors.leftMargin: Style.space(12)
+    anchors.leftMargin: Style.space(13) + 1
     anchors.verticalCenter: parent.verticalCenter
     width: Style.space(root.compact ? 14 : 22)
     height: width
@@ -107,19 +108,19 @@ Item {
       anchors.centerIn: parent
       visible: appIcon.status !== Image.Ready && faviconIcon.status !== Image.Ready
       textFormat: Text.PlainText
-      text: root.group.glyph || (root.group.app ? String.fromCodePoint(root.group.app.codePointAt(0)).toUpperCase() : "")
+      text: root.group.glyph || "\u{f009a}"
       maximumLineCount: 1
-      color: root.foreground
-      font.family: root.fontFamily
-      font.pixelSize: FoamyStyle.font.body
+      color: root.group.critical ? FoamyPalette.onSurface(Commons.Color.urgent, frame.headerFill) : Commons.Color.accent
+      font.family: FoamyStyle.monoFamily
+      font.pixelSize: FoamyStyle.font.title
     }
   }
   Text {
     id: labels
     anchors.left: avatar.right
-    anchors.leftMargin: Style.space(9)
+    anchors.leftMargin: Style.space(8)
     anchors.right: metadata.left
-    anchors.rightMargin: Style.space(9)
+    anchors.rightMargin: Style.space(8)
     anchors.verticalCenter: parent.verticalCenter
     textFormat: Text.PlainText
     text: root.group.app === "Unknown app" ? FoamyI18n.t("Unknown app") : (root.group.label || root.group.app)
@@ -132,9 +133,9 @@ Item {
   Row {
     id: metadata
     anchors.right: dismiss.left
-    anchors.rightMargin: Style.space(5)
+    anchors.rightMargin: Style.space(8)
     anchors.verticalCenter: parent.verticalCenter
-    spacing: Style.space(6)
+    spacing: Style.space(8)
     Rectangle {
       anchors.verticalCenter: parent.verticalCenter
       visible: root.group.timestamp > root.readMark
@@ -145,7 +146,17 @@ Item {
     }
     Text {
       textFormat: Text.PlainText
-      text: FoamyI18n.number(root.group.entries.length) + " · " + CenterText.relativeTime(root.group.timestamp, root.now, FoamyI18n.t)
+      visible: root.group.entries.length > 1
+      text: "· " + FoamyI18n.number(root.group.entries.length)
+      maximumLineCount: 1
+      color: Util.alpha(root.foreground, 0.65)
+      font.family: root.fontFamily
+      font.pixelSize: FoamyStyle.font.bodySmall
+    }
+    Text {
+      objectName: "notificationStackTime"
+      textFormat: Text.PlainText
+      text: CenterText.relativeTime(root.group.timestamp, root.now, FoamyI18n.t)
       maximumLineCount: 1
       color: Util.alpha(root.foreground, 0.65)
       font.family: root.fontFamily
@@ -156,17 +167,26 @@ Item {
     id: dismiss
     objectName: "notificationStackDismiss"
     anchors.right: parent.right
-    anchors.rightMargin: Style.space(6)
+    anchors.rightMargin: Style.space(9) + 1
     anchors.verticalCenter: parent.verticalCenter
-    iconName: "x"
-    foreground: root.foreground
+    width: Style.space(24)
+    height: width
+    iconName: ""
+    Ui.OpticalGlyph {
+      anchors.fill: parent
+      text: "×"
+      color: Util.alpha(root.foreground, 0.7)
+      fontFamily: root.fontFamily
+      fontSize: FoamyStyle.font.title
+      paintedSize: Style.space(8)
+      Accessible.ignored: true
+    }
     hasCursor: root.dismissHasCursor
     // Only the keys put the cursor here (the pointer hides it): the keys' border.
     cursorByKeys: true
     // The pointer can reach the button without entering the header anew.
     onHoveredChanged: if (hovered)
       root.pointerHovered(hover.point.scenePosition)
-    opacity: hover.hovered || root.hasCursor ? 1 : 0
     tooltipText: FoamyI18n.t(root.group.entries.length === 1 ? "Dismiss 1 notification" : "Dismiss %1 notifications", root.group.entries.length)
     onClicked: {
       root.pointerUsed()

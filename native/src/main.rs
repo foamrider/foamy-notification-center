@@ -9,13 +9,19 @@
 //!
 //! # Contract
 //!
-//! Every subcommand prints JSON (one object or one array, one line),
+//! Apart from the editor and capture commands, every subcommand prints JSON (one object or one array, one line),
 //! including failures: `{"ok":false,"error":"<message>"}`, exit 1. An
 //! unknown subcommand prints the usage on standard error and exits 64.
-//! Everything is created with umask 077. A store directory that cannot be
+//! Private state uses owner-only permissions. Capture restores the initiating umask for
+//! public screenshot directories, stock capture and the notification sender. A store directory that cannot be
 //! created fails every subcommand but `favicon` with "cannot create
 //! notification store" (the directory and the cause on standard error).
 //!
+//! - `capture` starts the user-selected screenshot application.
+//! - `capture-publish PRIVATE_PNG` prints a successfully published path.
+//! - `edit-omasnap PROGRAM INPUT` waits for the user-launched editor and its mode switches.
+//! - `finish-edit INPUT EDITOR EXIT [keep|replace TOKEN]` finishes a private edit.
+//! - `hold-edit INPUT` locks the session record on standard input for the editor launcher.
 //! - `sync` → `{"ok":true,"synced":true}`; errors "cannot normalize
 //!   notification archive", "cannot synchronize notification history"
 //! - `list [LIMIT] [QUERY]` → the archive as one array, newest first by
@@ -23,7 +29,8 @@
 //!   200) rows newer than the clear line and inside the age limit; QUERY (at
 //!   most 256 characters) matches "app summary body" (an empty app reads
 //!   "Unknown app") literally and case-insensitively with Unicode full case
-//!   folding. Errors "list limit must be a nonnegative integer", "search is
+//!   folding. Each row carries its `revision` (the SHA-256 of the row as
+//!   archived). Errors "list limit must be a nonnegative integer", "search is
 //!   too long", "cannot normalize notification archive", "cannot read
 //!   notification archive"
 //! - `remove KEY…` (keys `^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$`) →
@@ -32,16 +39,37 @@
 //! - `clear [MS]` (at most 16 digits; default now, never later) →
 //!   `{"ok":true,"cleared":true}`; errors "clear cutoff must be a millisecond
 //!   timestamp", "could not clear notifications"
-//! - `list`, `remove` and `clear` wait at most 40 s for the store lock
+//! - `list`, `remove`, `opened` and `clear` wait at most 40 s for the store lock
 //!   (`store::REQUEST_LOCK_WAIT`), then fail with "notification store is
 //!   busy"; their work, once they hold it, is not cut short. Every other
 //!   command waits for the lock as long as it takes.
+//! - `picture KEY REVISION [view-image|edit-screenshot]` returns
+//!   `{"ok":true,"file":"<private PNG>","copy":<preview-only>,"edit":<private edit session>,"revision":"<hex>"}`.
+//!   The store lock couples the archived revision to its retained PNG. A
+//!   missing row or preview, or a different revision, gives an empty path.
+//!   Full-resolution conversion consumes exactly the original bytes verified
+//!   against the accepted digest. Both full and preview replies name private
+//!   snapshots that survive subsequent archive replacement and dismissal.
+//!   A fallback after a matching original failed decoding adds `fullSizeUnavailable:true`.
+//!   At capacity the error is "image cache is full". If the filesystem cannot
+//!   verify a cached viewer file, the error is "image cache leases unavailable".
+//!   A picture request waits up to two seconds for the lock and scans one
+//!   archive line at a time (over 1 MiB: skipped).
+//! - `opened KEY REVISION` → `{"ok":true,"removed":<bool>,"cleaned":<bool>}`:
+//!   after a click handled KEY (its original opened, or its app was focused
+//!   in place of a picture), removes KEY as `remove` does, but only while
+//!   the row's revision is still REVISION (checked under the store lock); a
+//!   row updated in between stays. `cleaned` false: the row is removed, but
+//!   an image copy could not be deleted. Errors "opened needs a key and a
+//!   revision", "invalid notification key", "invalid revision", "could not
+//!   remove notifications", "notification store is busy".
 //! - `seen [STAMP]` → `{"ok":true,"seen":<stamp>}` (reads, or writes
 //!   `STAMP\n`); errors "seen must be a millisecond timestamp", "could not
 //!   save seen", "could not read seen"; `unread` → `{"ok":true,"unread":N}`
 //! - `seed [N]` → `{"ok":true,"seeded":N}`; `backfill` →
 //!   `{"ok":true,"filled":N}`; `prune` → `{"ok":true,"pruned":true}`
-//! - `watch` → archived rows (each the row's own line) and events, one per
+//! - `watch` → archived rows (each the row's own line with its `revision`,
+//!   as in `list`) and events, one per
 //!   line: `{"event":"storeChanged"}`, `{"event":"dndChanged"}`,
 //!   `{"event":"seenChanged"}`, `{"event":"pruned","keys":[…]}` (Foamy keys
 //!   dropped by retention, at most 1,000 per event, not for stock),
@@ -76,8 +104,10 @@
 //! Files under the store (0700; files 0600, written by atomic rename except
 //! appends): `archive.jsonl` (one row per line: key, imageFormat 1,
 //! sourceHash, stockHash, assetsHash, assetSources, desktopEntry, app,
-//! appIcon, summary, body, image, preview, file, fileAction, glyph, urgency,
-//! timestamp, in that order, numbers as written; a source timestamp that is
+//! appIcon, summary, body, image, preview, file, fileAction, fileDigest (only
+//! when the preview was accepted: the SHA-256 of the sender bytes it was made
+//! from; absent in older rows, which then open only the copy), glyph,
+//! urgency, timestamp, in that order, numbers as written; a source timestamp that is
 //! not a number of milliseconds in (0, 1e14) is archived as the key's stamp
 //! when that is in the same range, else as 0, and `sync` and `list` repair
 //! such a row an older helper archived),
@@ -118,10 +148,17 @@
 //! source it was written under finds the key in no source file an hour or
 //! more after its removal.
 
+mod capture;
+mod capture_receipt;
 mod casefold;
+mod edit_omasnap;
 mod images;
 mod ingest;
 mod json;
+mod open_cache;
+mod replace_screenshot;
+mod save_back;
+mod sender;
 mod stock;
 mod store;
 mod text;
@@ -142,9 +179,16 @@ const USAGE: &str = "notification-center: the store behind the Omarchy notificat
   clear [MS]         delete all of them up to MS (default now), and their images
   seen [MS]          read or set when the center was last opened
   unread             how many arrived since then
+  picture KEY REV    the one picture file a click on KEY (revision REV) may open
+  opened KEY REV     remove KEY after a click handled it, if still revision REV
   seed [N]           fill the archive with test traffic
   backfill           give older entries the picture their action points at
   prune              apply the retention limits now
+  capture            start a private screenshot capture
+  capture-publish PATH publish an export from the active capture
+  edit-omasnap PROGRAM INPUT  open a private copy and follow editor mode switches
+  hold-edit INPUT    lock the session record on standard input while its launcher runs
+  finish-edit INPUT EDITOR EXIT [keep|replace TOKEN]  finish a private editing session
   favicon            look up a website's cached favicon (JSON request on stdin)
 ";
 
@@ -168,6 +212,14 @@ pub fn sync(store: &mut Store) -> Result<(), String> {
         .map_err(|_| "cannot synchronize notification history".to_string())
 }
 
+/// A row revision as `list` gives it: 64 lowercase hex digits.
+fn valid_revision(revision: &str) -> bool {
+    revision.len() == 64
+        && revision
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn or_fail<T>(result: Result<T, String>) -> T {
     result.unwrap_or_else(|message| fail(&message))
 }
@@ -185,11 +237,80 @@ fn policy_dir() -> String {
         .unwrap_or_default()
 }
 
-fn run(args: Vec<String>) -> ExitCode {
+/// `umask` is the one the helper started with.
+fn run(args: Vec<String>, umask: u32) -> ExitCode {
     let command = args.first().map(String::as_str).unwrap_or("");
     let arg = |i: usize| args.get(i).map(String::as_str).filter(|a| !a.is_empty());
     let mut store = Store::from_env(policy_dir());
     match command {
+        "capture" if args.len() == 1 => {
+            use std::os::unix::process::CommandExt;
+            let output = ["OMASNAP_SCREENSHOT_DIR", "OMARCHY_SCREENSHOT_DIR"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .find(|v| !v.is_empty());
+            let error = capture::command(
+                std::path::Path::new(&store.dir),
+                std::path::Path::new(&store.policy_dir),
+                umask,
+                output.as_deref(),
+            )
+            .exec();
+            eprintln!("Could not launch screenshot capture: {error}");
+            return ExitCode::FAILURE;
+        }
+        "capture-publish" if args.len() == 2 => {
+            if let Err(error) = capture::publish_notification(
+                std::path::Path::new(&store.dir),
+                std::path::Path::new(&args[1]),
+            ) {
+                eprintln!("Could not publish this capture: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "edit-omasnap" if args.len() == 3 => {
+            return edit_omasnap::run(&args[1], &args[2]).unwrap_or_else(|error| {
+                eprintln!("Could not supervise the screenshot editor: {error}");
+                ExitCode::from(125)
+            });
+        }
+        "hold-edit" if args.len() == 2 => {
+            if let Err(error) = open_cache::hold(
+                std::path::Path::new(&store.dir),
+                std::path::Path::new(&args[1]),
+            ) {
+                eprintln!("Could not hold the editing session: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "finish-edit" => {
+            let [_, input, editor, status, decision @ ..] = args.as_slice() else {
+                fail("invalid edit session");
+            };
+            let valid_decision = match decision {
+                [] => true,
+                [action, token] => {
+                    matches!(action.as_str(), "keep" | "replace") && valid_revision(token)
+                }
+                _ => false,
+            };
+            if !matches!(editor.as_str(), "omasnap" | "tensaku-edit")
+                || status.parse::<u8>().is_err()
+                || !valid_decision
+            {
+                fail("invalid editor result");
+            }
+            match save_back::finish(
+                std::path::Path::new(&store.dir),
+                std::path::Path::new(input),
+                editor == "omasnap" && status == "0",
+                decision,
+                std::path::Path::new(&store.policy_dir),
+            ) {
+                Ok(outcome) => print_line(&outcome.reply()),
+                Err(_) => fail("Could not finish the screenshot edit. Its files have been kept."),
+            }
+        }
         "sync" => {
             store.quiet = true;
             or_fail(sync(&mut store));
@@ -268,6 +389,56 @@ fn run(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        "picture" => {
+            or_fail(store.ensure());
+            let (key, revision) = (arg(1).unwrap_or(""), arg(2).unwrap_or(""));
+            if args.len() != 3
+                && !(args.len() == 4 && matches!(arg(3), Some("edit-screenshot" | "view-image")))
+            {
+                fail("picture needs a key and a revision");
+            }
+            if !text::valid_key(key) {
+                fail("invalid notification key");
+            }
+            if !valid_revision(revision) {
+                fail("invalid revision");
+            }
+            match store.picture(key, revision, arg(3) == Some("edit-screenshot")) {
+                Ok(picture) => print_line(&format!(
+                    "{{\"ok\":true,\"file\":{},\"copy\":{},\"edit\":{},\"revision\":{}{}}}",
+                    json::jq_str(&picture.file),
+                    picture.copy,
+                    picture.edit,
+                    json::jq_str(&picture.revision),
+                    if picture.full_size_unavailable {
+                        r#","fullSizeUnavailable":true"#
+                    } else {
+                        ""
+                    }
+                )),
+                Err(error) => fail(&error),
+            }
+        }
+        "opened" => {
+            or_fail(store.ensure());
+            let (key, revision) = (arg(1).unwrap_or(""), arg(2).unwrap_or(""));
+            if args.len() != 3 {
+                fail("opened needs a key and a revision");
+            }
+            if !text::valid_key(key) {
+                fail("invalid notification key");
+            }
+            if !valid_revision(revision) {
+                fail("invalid revision");
+            }
+            let (removed, cleaned) =
+                or_fail(store.request("could not remove notifications", |s| {
+                    s.remove_opened(key, revision)
+                }));
+            print_line(&format!(
+                "{{\"ok\":true,\"removed\":{removed},\"cleaned\":{cleaned}}}"
+            ));
+        }
         "unread" => {
             or_fail(store.ensure());
             let seen = store.seen().unwrap_or_else(|_| fail("could not read seen"));
@@ -317,10 +488,10 @@ fn main() -> ExitCode {
     if raw.first().is_some_and(|a| a == "favicon") {
         return foamy_helper::favicon::run();
     }
-    foamy_helper::process::set_umask(0o077);
+    let umask = foamy_helper::process::set_umask(0o077);
     let args: Vec<String> = raw
         .into_iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    run(args)
+    run(args, umask)
 }

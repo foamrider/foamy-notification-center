@@ -6,7 +6,7 @@ Notification history with app stacks, search, and do not disturb.
 
 ## Install
 
-Requires Omarchy 4.5 with stock notifications or Foamy Notifications enabled, `jq`, `wl-paste`, and GNU `timeout`, plus
+Requires Omarchy 4.5 or 4.6 with stock notifications or Foamy Notifications enabled, `jq`, `wl-paste`, and GNU `timeout`, plus
 `inotify-tools`. The archive and the website favicon lookup are a bundled helper
 (`bin/x86_64`, `bin/aarch64`, built from `native/`); it needs no Python or Rust.
 On other CPUs the center shows that the helper isn't available.
@@ -18,14 +18,19 @@ BMP/ICO and self-contained SVG app icons and attached images are also supported.
 SVG uses librsvg through ImageMagick in an empty working directory; external
 resources are unavailable. Transparency and aspect ratio are preserved; themed
 app icons still resolve normally.
-Conversion uses a plugin-local policy: no delegates or disk pixel cache, an
-8,192-pixel width/height limit, a 128 MiB pixel cache, a 512 MiB process memory
-limit, and a five-second deadline, after which the converter and its children are killed.
+Conversion disables delegates and disk pixel caches. Each image is limited to
+8,192 pixels per side, 512 MiB of process address space and five seconds.
+The pixel cache is normally limited to 128 MiB. Large screenshot previews and
+full-size clicks allow up to 320 MiB for 8-bit, non-interlaced RGB or RGBA PNGs
+from 4,194,304 through 11,059,200 pixels (including 3840 × 2160 and 5120 × 2160).
+The decoder strips sender metadata and writes a new, single-frame PNG.
 Unsupported, oversized, or failed images are omitted; notification text remains
 archived and app icons fall back to the app glyph. Missing conversion tools also
 omit file-backed images rather than exposing originals to the shell. Existing
 archived images are normalized before the first read, even when their sender
-files have disappeared. Opening a picture still uses its original file.
+files have disappeared. Opening a picture uses a private full-resolution PNG when the
+sender file still matches the accepted bytes. Otherwise the viewer shows a
+snapshot of the saved preview.
 
 ```sh
 omarchy plugin add https://github.com/foamrider/foamy-notification-center.git --enable
@@ -85,6 +90,26 @@ to answer); its section shows a muted "Plugin not installed" or "Plugin not
 enabled" message. Opening this panel does not enable it. Invalid values and
 save/read failures are shown in the panel. Back or Escape returns from Settings; dropdowns
 and numeric editors consume Escape first to cancel their edit.
+
+**Always-allowed commands** lists the commands you chose **Always allow** for
+in Foamy Notifications' approval prompt: a notification that carries one of
+them runs it on click without asking. Foamy's built-in commands come first,
+marked **Built in**: `omarchy-menu-keybindings`, `omarchy-shell shell toggle
+omarchy.network` and `omarchy menu summon setup.default.agent`, from Omarchy
+4.5's first-run notices. Each only opens a menu or a panel. The first-run
+notices that start `omarchy-update`, `omarchy-setup-security-fingerprint` or
+`omarchy-setup-git` in a terminal are not built in and ask, because these
+commands change the system (the first two after sudo authentication) or your
+Git settings; see Foamy Notifications' README. Each command shows exactly as
+the prompt showed it, one quoted argument per line, with every character
+outside printable ASCII as its code (for example `\u{E5}` for å), because
+letters of different scripts can look the same, and a space as `\u{20}`, so
+it stays visible where a long argument wraps. The trash button requests removal,
+including for a built-in command. The row stays visible until Foamy Notifications
+confirms the removal. The next click on that command asks for approval. The section only removes: Foamy owns the
+list (`approvedCommands`, `removeApprovedCommand`) and only its prompt adds to
+it or brings a removed built-in command back.
+The section shows only with a Foamy that approves commands (see below).
 
 Select the desktop language in **Omarchy → Setup → Language**. Existing widget `language` values are ignored.
 
@@ -157,22 +182,122 @@ nothing arrives; expired entries never show. **Clear all deletes** the archived
 entries and their images (and asks Foamy Notifications to drop its own copies). Silenced notifications
 remain in history; stock Omarchy exceptions still apply.
 
-The default `clickAction: "Auto"` first tries the current popup action through
-Foamy Notifications. If that action is unavailable, it opens an absolute PNG,
-JPEG, GIF, or WebP path, or focuses the sending app when no image is available.
-The standard two-argument `omasnap` or legacy `tensaku-edit` screenshot action becomes a fixed
-`edit-screenshot` intent, so screenshots remain editable after expiry or
-reload. Editing prefers Omasnap, falls back to Tensaku, and finally to
-`xdg-open` when neither editor is installed. Other images open with `xdg-open`. Missing files, unavailable apps, or immediate launch failures leave
-the entry available for retry.
+With `clickAction: "Auto"`, a saved Omasnap notification opens the picture.
+Its **Open** and **Edit** buttons continue to work after the popup expires.
+The older single Edit action still opens the editor. For other notifications
+the center tries the live popup action, then the archived picture or the
+sending app. The **Focus the app** and **Nothing** settings still govern
+clicks on the card.
+
+For a picture click, the center sends only an intent, key and row revision to
+its helper. The helper takes the store lock and checks for the accepted
+preview for that revision. A changed row makes the panel reload. A matching
+row can open a full-resolution PNG when its original is a regular, single-link
+file outside the store with a safe path and its bytes still match the SHA-256
+recorded at ingest. The helper reads at most 5 MiB plus one overflow byte,
+then gives the verified bytes to the bounded raster decoder. Only the first
+frame is exported. The full-size PNG is limited to 32 MiB. The viewer or
+editor receives a private normalized file in the store. Neither the original
+path nor Omasnap's sender-supplied recent document ID goes to that program.
+
+If the original changes or disappears, **Edit** opens a snapshot of the saved
+preview in the viewer. The panel stays open and shows the error in red on
+the screenshot card, below its action buttons. The preview
+can be smaller than the original (up to 720 × 720). If no usable preview is
+available, explicit **Open** or **Edit** reports an error and keeps the row.
+If the hash matches but the full-size decoder cannot finish, Center explains
+why it opened the saved preview. New archive rows record
+the hash of the accepted preview as well as the source. Older rows without a
+source hash can still open their saved preview. New and older viewer snapshots
+remain independent of the archive when the same notification is updated.
+
+The viewer cache retains up to 16 PNGs. A new image can evict the oldest
+snapshot after a one-minute grace period. Reopening a snapshot renews that
+period. **Clear All** and the retention limits also remove every snapshot
+older than a minute whose bytes still match the filename. If a viewer saves
+over its copy, Open uses another read-only snapshot. The edited file keeps
+its path and does not count toward the cache limit, even if the viewer saved
+it read-only. Center remembers byte comparisons in its private `viewer-checks`
+file. Each pass reads at most 512 MiB of snapshot content. A later pass can
+continue after reaching that limit. If file leases are unavailable, Center keeps the row and reports
+the problem when it cannot verify an existing snapshot for reuse or removal.
+Modified files and unrecognized entries are kept. Editing uses a
+separate private input per
+session, with at most 16 sessions. A session stays active while its
+launcher, editor or any process they started is running. When all 16 are
+taken, **Edit** moves the oldest session that is no longer active and is
+older than a minute to `recovered-edits/<session>/session/`, unchanged. The
+launcher prefers Omasnap, then Tensaku. With neither editor
+installed, the picture opens in the viewer. Successfully opening a full-size
+picture or focusing the app dismisses only the clicked revision. Viewing a
+cached preview leaves its notification in history.
+
+You can switch between Omasnap's overlay and window with **W** and keep
+editing. When you press **Save**, Center checks the original's SHA-256
+and filesystem identity again. It fully decodes the editor's single PNG
+(up to 32 MiB) under the same image limits before publishing those exact
+bytes. If the export is damaged or the decoder cannot finish, Center keeps
+the export separately and leaves the original at its path.
+
+A matching capture receipt lets Center update that file automatically.
+For an older screenshot, a dialog shows
+the full destination. Choose **Replace file** to update it or **Keep edited
+copy** to save separately. Closing the dialog, or running without Zenity,
+also keeps the edit separately. Copying to the clipboard or cancelling
+the editor leaves the original alone.
+
+Each successful replacement keeps the previous full-size PNG next to the
+original as `Screenshot-before-edit-<session>.png`. The completion notice
+also gives the path to an independent copy of the confirmed edit. Replacing
+the public file later cannot remove that private copy.
+
+Omasnap's **Copy Path** and **Reveal** use its export in
+`recovered-edits/<session>/output/` under Center's private state directory.
+The export stays there after Save, including when another app changes the
+original and Center saves separately. Center keeps these edited files until
+you remove them. If the helper stops while updating the original, check
+`opened-images/<session>/save.json` for the destination and backup names.
+After a later **Edit** recovers that session, the file is in
+`recovered-edits/<session>/session/save.json`. The editor export is still in
+`recovered-edits/<session>/output/`.
 
 With Foamy Notifications, a notification it received in this shell keeps the
 popup's click and buttons here for 24 hours: the sender's own actions while the
 sender is live, and Omarchy click commands and `--action` buttons. Foamy holds
-them in memory and runs them (`centerActions`, `invokeCenterAction`); the center
+them in memory and runs them (`centerActions`, `invokeCenterActionWithApproval`); the center
 only shows their labels and passes on which one was pressed (number keys 1–9 on
 the keyboard cursor's row). They are gone after a shell restart, 100 newer
 notifications, or 24 hours, and the row then falls back as below.
+
+Foamy runs an Omarchy click command or `--action` button only after you
+approved that exact command in its own prompt, also for a click here: the
+first time, the click opens Foamy's prompt above its pop-ups, nothing runs and
+this list shows "Approve or cancel the command in the pop-up notification."
+When Foamy answers `checking` (it asks its helper whether the command is
+always allowed, then runs it or opens its prompt), the panel closes as after a
+click that ran, so the prompt is not hidden behind it.
+The entry stays until the command ran. The center asks Foamy to run a click or
+a button only when Foamy's latest `storeInfo` answer has `"commandApproval":
+true`, and only through `invokeDefaultWithApproval` and
+`invokeCenterActionWithApproval`, which only a Foamy with the prompt has. While
+Foamy changes (`peerChanged store`) or reports that it is not ready, the center
+forgets that answer and the buttons it read, and an answer that the Foamy it
+asked gives after that (about the source, the buttons, the list, a removal, a
+press or a click) counts for nothing, and a press that waited for it no longer
+blocks the next one. With an older Foamy it shows no
+buttons and a click uses the fixed picture opener or app focus, as for stock
+Omarchy; an older Foamy that replaced a newer one between two reads answers
+those calls with an error and runs nothing.
+
+The settings page lists the always-allowed commands as Foamy sends them. When
+Foamy says its list could not be read, the page says that no command is
+allowed. When the page itself cannot read Foamy's answer (no answer, or a reply
+with an entry the page cannot show or that does not say whether it is built
+in, an argument list Foamy's helper would reject, or more than 100 of your
+commands or 16 built-in ones), it says only that, never a shorter list: it
+does not know what Foamy allows. A command longer than 4,096 shown characters
+is cut with "…" and can still be removed. Foamy's other messages about the
+list (it is full, or a change could not be saved) show translated under it.
 
 Sender commands (`exec` and `execArgv`) are never replayed or kept in the archive.
 Custom screenshot editors work while their popup action is live; after expiry,
@@ -221,13 +346,14 @@ Omarchy (`~/.local/state/omarchy/notifications`, arrays or older per-file archiv
 and an older Foamy without `storeInfo` is read at its legacy location. Dismissing
 or clearing here asks Foamy (`releaseHistory`, `releaseHistoryBefore`) to drop its
 copies; Foamy reports handled clicks with `foamy.notification-center.store
-handled` and in its journal, and tells the center to re-read with `peerChanged`.
+handled` and in its journal, and tells the center to re-read with `peerChanged`
+(`store`, `preferences`, `actions`, or `approvals` for the always-allowed commands).
 These calls are answered in-process.
 Changing the enabled plugin in `shell.json` re-resolves the source. There is no periodic archive polling;
 opening the panel also requests a fresh list. Reads which overlap newer events
 are retried, and duplicate filesystem events skip retention work.
 
-When Foamy Notifications is running, Auto clicks without pictures request the exact live
+When Foamy Notifications is running (and states `commandApproval`), Auto clicks without pictures request the exact live
 notification's default action, letting the browser or app open its own destination.
 Foamy keeps live browser callbacks available when popups expire, are hidden, or
 are silenced. Clicking those history entries can still open the original destination.
@@ -243,6 +369,76 @@ Text-only replacements reuse retained images and previews. Each plugin still own
 its own image lifetime and cleanup: the center's longer retention does not depend
 on the popup cache. Changed source files invalidate thumbnail reuse; conversion
 limits and text-only fallback remain in place.
+
+### Screenshot capture receipts
+
+To let Center save an edited screenshot to its original location, bind the
+ordinary screenshot shortcuts to the plugin's `bin/capture-screenshot`.
+This entry starts Omasnap with Omarchy's normal `--notify` option. The hook accepts the saved-image notification arguments used by Omasnap 1.25 and 1.27. It
+uses `OMASNAP_SCREENSHOT_DIR` or, when unset, `OMARCHY_SCREENSHOT_DIR`.
+An absolute output directory owned by the user and writable only by the user
+enables recording. It must be on ext2/3/4, Btrfs, XFS, tmpfs or F2FS, which
+provide the hard links, no-replace renames and unnamed temporary files that
+publication uses. Otherwise, or when neither variable supplies a suitable
+directory, the entry uses the stock capture command. It also uses stock capture
+when the inherited ACL would prevent Omasnap from using its private staging
+directory or give another user access to it. On F2FS, Center can record a
+capture and keeps subsequent edits in a separate file.
+
+Omasnap chooses the filename and writes to a fresh hidden directory inside
+the configured output directory. On Save, its private notification hook
+publishes the file under that filename, adding `-2`, `-3` and so on for
+collisions. It then records the file and forwards the localized notification
+with its original Open and Edit actions. Copy and Cancel require no export
+file. A custom Save As outside the private directory keeps the selected
+destination and uses confirmation for subsequent write-back. Omasnap's
+Save As chooser derives its initial suggestion from its capture directory.
+Existing files and captures from other launchers also use confirmation.
+
+A notification in any other layout that names the hidden directory is not
+forwarded. When one of its arguments is exactly an export in that directory,
+the hook publishes it and shows "Screenshot saved" with the public path and
+no actions. Otherwise it shows "Screenshot publication interrupted" with the
+hidden directory, which keeps the export. Both notices follow the Omarchy
+language setting, in English or Norwegian. An Omasnap that saves without
+any notification leaves the export in the hidden directory.
+
+Omasnap runs with the helper's umask 077, so the hidden directory it creates
+is private. When creating a missing output directory, Center respects the
+parent's default ACL or, if there is none, the shortcut's starting umask.
+The stock command, the notification sender and the programs its Open and Edit
+actions start also get that umask. Omasnap 1.25
+saves its PNG files with mode 0600 under any umask; publication keeps that
+mode.
+
+The hook accepts a per-capture HMAC-SHA-256 tag tied to the configured
+directory's device, inode and fresh export name. The real sender receives
+the ordinary PATH, screenshot directory and action arguments. The Center
+store holds a 32-byte private key and the latest 1,000 receipts (at most
+224,000 bytes), updated atomically under a two-second lock. Receipts bind
+the canonical path, device, inode, change time and source SHA-256. Receipt
+checks use the open file that supplied the digest. A successful edit can
+renew only the receipt for its original version. The local user's account,
+installed software and private state directory form the trust boundary.
+
+Publication first keeps a recovery link in the private capture directory
+and flushes it to disk. It then links the opened export at a free name with `linkat` through
+`/proc/self/fd`, so it publishes the file whose bytes it read, never a file
+that replaced the private name, and never replaces an existing file. If
+another save replaced the private name before the link, the opened bytes are
+published as a new file with the same mode, and the newer export keeps its
+name. The private name is then moved to a fresh private name and removed
+only if it still names the published file. A newer export found there
+returns to its name, or, if that is taken again, is published as well and
+its path written to standard error. The hook tries at most 1,000 names with
+a ten-second deadline. If publication is interrupted, the notification
+shows the export, private recovery file, or public path that still matches the capture's device
+and inode. Before the first link attempt, it shows the original export if
+present. If it cannot locate the file, it
+shows the directory to inspect. An interrupted notification offers no file
+actions. When a new export takes the private name, the interruption notice
+lists both surviving files. Captures above Center's 5 MiB original-image
+limit still publish without a receipt.
 
 ## Verifying the helper binaries
 
@@ -336,6 +532,7 @@ bash tests/kit-check.sh
 python3 tests/browser-ui.py
 python3 tests/settings-ui.py
 python3 tests/settings-number.py
+python3 tests/settings-approvals.py
 python3 tests/images-ui.py
 python3 tests/panel-ui.py
 python3 tests/rtl-rows.py

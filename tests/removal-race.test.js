@@ -11,17 +11,17 @@ function service() {
   const context = vm.createContext({
     entries: [], removedKeys: {}, pageSize: 500, archiveRevision: 0,
     removeBatchSize: 200, removeQueueLimit: 20000,
-    pendingRemovalKeys: [], activeRemovalKeys: [], removalError: "",
+    openedProc: {running: false, launched: false}, openedQueue: [], pendingRemovalKeys: [], activeRemovalKeys: [], removalError: "",
     removeErrors: { text: "" },
     watchProc: {launched: false, running: false, write() {}}, drainingRemovalBatches: [], drainingRemovalCount: 0,
     removeProc: { running: false, launched: false, command: [] },
     entriesReset() {}, entryAdded() {}, storeCommand(args) { return args }, storeUnavailable() { return false },
     Quickshell: { execDetached() {} },
-    quietRemovalKeys: {}, foamySource: true, peer: { call() {} },
+    quietRemovalKeys: {}, helperRemovedKeys: {}, foamySource: true, peer: { call() {} },
     searchQuery: "", entriesQuery: "", listLimit: 500, hasMore: false, unreadSource: [], reloadArchive: { restart() {} }
   })
   context.root = context
-  for (const name of ["remove", "removeMany", "startRemoval", "finishRemoval", "retireRemovalBatches", "finishClear", "absorb", "absorbUnread", "visibleEntries"]) {
+  for (const name of ["remove", "removeMany", "startRemoval", "finishRemoval", "acknowledgeRemoved", "retireRemovalBatches", "finishClear", "absorb", "absorbUnread", "visibleEntries"]) {
     const start = source.indexOf(`  function ${name}(`)
     assert.notEqual(start, -1, name)
     const end = source.indexOf("\n  }", start) + 4

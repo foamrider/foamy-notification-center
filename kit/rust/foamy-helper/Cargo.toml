@@ -1,4 +1,4 @@
-# foamy-kit 0.17.1 5d0bb820c3fa3972f9ff144f6a3eeb93f6b45bb9a366ee1cfe9e220787cded2d — do not edit; change foamy-kit and run sync
+# foamy-kit 0.18.1 03a078fa4506da58c930d014ac3a0b5a33651804537502ef2211d6c1f02b2017 — do not edit; change foamy-kit and run sync
 # Shared library of the foamy plugin helpers; see src/lib.rs. Vendored into
 # plugins as kit/rust/foamy-helper and used by path. The version only changes
 # with the public API (a plugin then runs `cargo update -p foamy-helper`), so
@@ -18,8 +18,8 @@ description = "Bounded I/O, JSON lines, atomic files, locks and bounded child pr
 # foamy-notification-center). Pure Rust: a built-in read-only SQLite reader.
 favicon = ["dep:libc"]
 # seccomp-BPF filters, Landlock exec restriction, bubblewrap argv
-# (foamy-lock, foamy-github).
-sandbox = ["dep:libc", "dep:seccompiler", "dep:landlock"]
+# (foamy-lock, foamy-github). rustix's `thread` sets PR_SET_NO_NEW_PRIVS.
+sandbox = ["dep:libc", "dep:seccompiler", "dep:landlock", "rustix/thread"]
 # HTTPS: rustls with Graviola crypto (pure Rust + assembly, reproducible
 # cross-builds without a C compiler) and the system trust store
 # (foamy-train, foamy-lock, foamy-weather, foamy-syncthing).

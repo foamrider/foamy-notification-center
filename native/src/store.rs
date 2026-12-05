@@ -4,7 +4,7 @@
 //! skipped (`fromjson?`).
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,6 +41,42 @@ pub const DAY_MS: i128 = 86_400_000;
 pub const REQUEST_LOCK_WAIT: Duration = Duration::from_secs(40);
 /// The error a request answers when [`REQUEST_LOCK_WAIT`] ran out.
 pub const BUSY: &str = "notification store is busy";
+
+/// What `picture KEY` allows a click to open: `file` ("" for nothing),
+/// whether an editor may get it, and whether it is the accepted copy.
+#[derive(Default)]
+pub struct Picture {
+    pub file: String,
+    pub edit: bool,
+    pub copy: bool,
+    pub full_size_unavailable: bool,
+    /// [`row_revision`] of the row answered for ("" without one).
+    pub revision: String,
+}
+
+/// Which version of an archive row a click saw: the SHA-256 of the row as
+/// the archive writes it. Any update under the same key changes it.
+fn row_revision(row: &Value) -> String {
+    text::sha256_hex(json::jq(row).as_bytes())
+}
+
+/// A row as the panel gets it (`list`, `watch`): with `revision`, which the
+/// panel hands back with a click so that `picture` answers for that row
+/// version only. About 78 bytes more per row.
+fn with_revision(row: Value) -> Value {
+    let revision = row_revision(&row);
+    match row {
+        Value::Obj(mut object) => {
+            object.insert("revision", Value::Str(revision));
+            Value::Obj(object)
+        }
+        other => other,
+    }
+}
+
+/// Longest archive line `picture` reads (a row is at most a 128 KiB source
+/// plus its escaping and hashes); longer lines are skipped, not buffered.
+const MAX_PICTURE_ROW: u64 = 1024 * 1024;
 
 /// A millisecond stamp must round-trip exactly through the QML number.
 pub fn seen_stamp(bytes: &[u8]) -> Option<u64> {
@@ -283,6 +319,7 @@ impl Store {
         Images {
             dir: &self.images,
             policy_dir: &self.policy_dir,
+            sender: Default::default(),
         }
     }
 
@@ -290,10 +327,14 @@ impl Store {
         now_ms().saturating_sub(self.keep_days.saturating_mul(DAY_MS))
     }
 
-    /// An archived row as the watcher streams it (not for a plain `sync`).
+    /// An archived row as the watcher streams it (not for a plain `sync`),
+    /// with its revision as `list` gives it.
     pub fn entry(&self, line: &str) {
         if !self.quiet {
-            print_line(line);
+            match row(line.as_bytes()) {
+                Some(value) => print_line(&json::jq(&with_revision(value))),
+                None => print_line(line),
+            }
         }
     }
 
@@ -657,6 +698,17 @@ impl Store {
     /// One locked rewrite for any number of keys; tombstones with the
     /// archived timestamp (else the key's stamp, else 0); our image copies go.
     pub fn remove_keys(&mut self, keys: &[String]) -> Step {
+        if self.drop_keys(keys)? {
+            Ok(())
+        } else {
+            Err(Bad)
+        }
+    }
+
+    /// [`Store::remove_keys`], saying whether the image copies went too:
+    /// false when one could not be removed after the rows and tombstones
+    /// were written (the removal itself stands).
+    fn drop_keys(&mut self, keys: &[String]) -> Step<bool> {
         let data = read_file(&self.archive)?;
         let found = |value: &Value| -> json::Jq<bool> { indexed(keys, &value.field("key")?) };
         let (kept, failed) = per_line(&data, |row| match row {
@@ -682,12 +734,13 @@ impl Store {
         }
         self.add_tombstones(&stones)?;
         write_atomic(&self.archive, &joined(&kept))?;
+        let mut cleaned = true;
         for key in keys {
             for copy in self.image_copies(key) {
-                remove_quiet(&copy).map_err(|_| Bad)?;
+                cleaned &= remove_quiet(&copy).is_ok();
             }
         }
-        Ok(())
+        Ok(cleaned)
     }
 
     /// Clear, first step: raise the clear line to the cutoff (default now,
@@ -711,6 +764,7 @@ impl Store {
     /// Clear, second step: delete every archived row up to `stamp` and its
     /// images. Readers already hide them behind the clear line.
     pub fn drop_cleared(&mut self, stamp: i128) -> Step {
+        self.expire_viewer_snapshots();
         if !nonempty(&self.archive) {
             return Ok(());
         }
@@ -768,6 +822,15 @@ impl Store {
         Ok(())
     }
 
+    /// Viewer snapshots are not tied to rows, so clearing or pruning any row
+    /// expires every snapshot past its grace period. A failure leaves them
+    /// for the next pass and does not undo the rows' removal.
+    fn expire_viewer_snapshots(&self) {
+        if let Err(error) = crate::open_cache::expire_viewer_snapshots(Path::new(&self.dir)) {
+            eprintln!("notification-center: could not expire viewer snapshots: {error}");
+        }
+    }
+
     // --------------------------------------------------------- retention
 
     /// Whether a limit can have been crossed: more rows than the ceiling, or
@@ -804,6 +867,7 @@ impl Store {
     /// keys get tombstones; dropped Foamy keys are reported under `watch`.
     pub fn prune(&mut self) -> Step {
         self.trim_tombstones();
+        self.expire_viewer_snapshots();
         if !nonempty(&self.archive) {
             return Ok(());
         }
@@ -969,6 +1033,10 @@ impl Store {
                     let source =
                         text::cmdsub(&json::jq_raw(&value.field(slot)?.or(Value::str(""))));
                     slots[i] = images.archive(&source, &key, slot);
+                    // Keep legacy rows and files together until the sender read can finish.
+                    if images.sender.incomplete() {
+                        return Err(Bad);
+                    }
                 }
             }
             let Value::Obj(mut object) = value.clone() else {
@@ -1026,13 +1094,15 @@ impl Store {
             return Ok(());
         };
         let armed = text::lines_text(&data).iter().any(|line| {
-            ["\"exec\"", "\"execArgv\""].iter().any(|name| {
-                line.match_indices(name).any(|(at, _)| {
-                    line[at + name.len()..]
-                        .trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}'])
-                        .starts_with(':')
+            ["\"exec\"", "\"execArgv\"", "\"execActions\""]
+                .iter()
+                .any(|name| {
+                    line.match_indices(name).any(|(at, _)| {
+                        line[at + name.len()..]
+                            .trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}'])
+                            .starts_with(':')
+                    })
                 })
-            })
         });
         if armed {
             self.backfill_previews();
@@ -1078,6 +1148,7 @@ impl Store {
                         let mut o = o.clone();
                         o.remove("exec");
                         o.remove("execArgv");
+                        o.remove("execActions");
                         Some(Value::Obj(o))
                     }
                     Value::Null => Some(Value::Null),
@@ -1098,18 +1169,25 @@ impl Store {
                 });
                 file_src = text::preview_source(&exec);
             }
-            let file_src = text::strip_file_url(&file_src).to_string();
+            let file_src = text::sender_path(&file_src);
             let mut file_action = raw(&or_empty("fileAction"));
-            if file_action != "edit-screenshot" {
-                file_action = text::screenshot_action(&raw(&or_empty("execArgv")), &file_src);
+            if !matches!(
+                file_action.as_str(),
+                "edit-screenshot" | "screenshot-buttons" | "view-image"
+            ) {
+                let actions = Value::Str(raw(&or_empty("execActions")));
+                file_action = text::image_action(&raw(&or_empty("execArgv")), &actions, &file_src);
             }
             if file_src.is_empty() {
                 file_action.clear();
             }
             let mut preview = raw(&or_empty("preview"));
+            // Only a preview made here gets a digest: of the bytes it was made from.
+            let mut digest = String::new();
+            let mut preview_digest = String::new();
             if preview.is_empty() && !file_src.is_empty() && self.previews && text::valid_key(&key)
             {
-                preview = images.copy(&file_src, &key, "preview");
+                (preview, digest, preview_digest) = images.accept(&file_src, &key, "preview");
                 if !preview.is_empty() {
                     filled += 1;
                 }
@@ -1123,6 +1201,10 @@ impl Store {
                 object.insert("file", Value::Str(file_src.clone()));
                 object.insert("fileAction", Value::Str(file_action.clone()));
                 object.insert("preview", Value::Str(preview.clone()));
+                if !digest.is_empty() {
+                    object.insert("fileDigest", Value::Str(digest.clone()));
+                    object.insert("previewDigest", Value::Str(preview_digest.clone()));
+                }
                 out.push(json::jq(&Value::Obj(object)));
             }
         }
@@ -1196,7 +1278,11 @@ impl Store {
             rows.push((n.f64(), value));
         }
         rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let page: Vec<Value> = rows.into_iter().take(limit).map(|(_, v)| v).collect();
+        let page: Vec<Value> = rows
+            .into_iter()
+            .take(limit)
+            .map(|(_, row)| with_revision(row))
+            .collect();
         Ok(json::jq(&Value::Arr(page)))
     }
 
@@ -1219,6 +1305,182 @@ impl Store {
             }
         }
         count.to_string()
+    }
+
+    /// Take a snapshot under the ingest lock so updating a key cannot swap
+    /// its retained preview between checking the revision and copying its bytes.
+    pub fn picture(
+        &mut self,
+        key: &str,
+        wanted: &str,
+        request_edit: bool,
+    ) -> Result<Picture, String> {
+        // Reserve time for identification and decoding inside the 20-second click deadline.
+        self.request_wait = self.request_wait.min(Duration::from_secs(2));
+        self.request("cannot read notification archive", |store| {
+            let Some(found) = store.archived_row(key)? else {
+                return Ok(Ok(Picture::default()));
+            };
+            Ok(store.prepare_picture(found, key, wanted, request_edit))
+        })?
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::StorageFull {
+                "image cache is full".to_owned()
+            } else if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::open_cache::ViewerLeaseUnavailable>())
+            {
+                error.to_string()
+            } else {
+                "cannot prepare notification image".to_owned()
+            }
+        })
+    }
+
+    fn prepare_picture(
+        &self,
+        found: Value,
+        key: &str,
+        wanted: &str,
+        request_edit: bool,
+    ) -> io::Result<Picture> {
+        let revision = row_revision(&found);
+        if revision != wanted {
+            return Ok(Picture {
+                revision,
+                ..Picture::default()
+            });
+        }
+        let string = |name: &str| match found.field(name) {
+            Ok(Value::Str(s)) => s,
+            _ => String::new(),
+        };
+        let copy = format!("{}/{key}-preview.png", self.images);
+        let store = fs::canonicalize(&self.dir)?;
+        let preview = if string("preview") == format!("file://{copy}")
+            && found
+                .field("imageFormat")
+                .map_err(|_| io::ErrorKind::InvalidData)?
+                == Value::int(1)
+            && fs::symlink_metadata(&copy).is_ok_and(|m| {
+                m.file_type().is_file()
+                    && std::os::unix::fs::MetadataExt::uid(&m)
+                        == rustix::process::geteuid().as_raw()
+            }) {
+            foamy_helper::fs::read_file_limited(Path::new(&copy), crate::images::MAX_IMAGE_BYTES)
+                .ok()
+        } else {
+            None
+        };
+        let preview_digest = string("previewDigest");
+        let Some(preview) = preview.filter(|p| {
+            !p.is_empty() && (preview_digest.is_empty() || text::sha256_hex(p) == preview_digest)
+        }) else {
+            return Ok(Picture {
+                revision,
+                ..Picture::default()
+            });
+        };
+        let (file, digest) = (string("file"), string("fileDigest"));
+        let verified = crate::images::verified_original(&store, file, &digest);
+        let matched_original = verified.is_some();
+        if let Some((real, bytes, metadata)) = verified
+            && let Some(png) = self.images().normalize_click(bytes, false)
+        {
+            let edit = request_edit
+                && matches!(
+                    string("fileAction").as_str(),
+                    "edit-screenshot" | "screenshot-buttons"
+                );
+            let output = if edit {
+                crate::images::editor_file(&store, &png, Path::new(&real), &digest, &metadata)
+            } else {
+                crate::images::viewer_file(&store, &png)
+            }?;
+            return Ok(Picture {
+                file: output
+                    .to_str()
+                    .ok_or(io::ErrorKind::InvalidData)?
+                    .to_owned(),
+                edit,
+                copy: false,
+                revision,
+                ..Picture::default()
+            });
+        }
+        // Older archives have no digest of the normalized PNG. Decode those
+        // copies again before giving a viewer their private snapshot.
+        let png = if preview_digest.is_empty() {
+            self.images().normalize_click(preview, true)
+        } else {
+            Some(preview)
+        };
+        let Some(png) = png else {
+            return Ok(Picture {
+                revision,
+                ..Picture::default()
+            });
+        };
+        let output = crate::images::viewer_file(&store, &png)?;
+        Ok(Picture {
+            file: output
+                .to_str()
+                .ok_or(io::ErrorKind::InvalidData)?
+                .to_owned(),
+            edit: false,
+            copy: true,
+            full_size_unavailable: matched_original,
+            revision,
+        })
+    }
+
+    /// `opened KEY REVISION`: a click opened KEY's original, so the row goes,
+    /// as `remove` takes it, but only while it is still the version
+    /// `picture` answered for: an update that arrived in between stays.
+    /// Called under the store lock. Says whether it removed the row, and
+    /// whether its image copies went too (a copy left behind does not undo
+    /// the committed removal).
+    pub fn remove_opened(&mut self, key: &str, revision: &str) -> Step<(bool, bool)> {
+        match self.archived_row(key)? {
+            Some(row) if row_revision(&row) == revision => {
+                Ok((true, self.drop_keys(&[key.to_string()])?))
+            }
+            _ => Ok((false, true)),
+        }
+    }
+
+    /// The first archive row whose key is `key`, read one line at a time;
+    /// a line longer than [`MAX_PICTURE_ROW`] is skipped.
+    fn archived_row(&self, key: &str) -> Step<Option<Value>> {
+        let file = match fs::File::open(&self.archive) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Bad),
+        };
+        let mut reader = io::BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = io::Read::take(&mut reader, MAX_PICTURE_ROW + 1)
+                .read_until(b'\n', &mut line)
+                .map_err(|_| Bad)?;
+            if read == 0 {
+                return Ok(None);
+            }
+            if line.last() != Some(&b'\n') && read as u64 > MAX_PICTURE_ROW {
+                reader.skip_until(b'\n').map_err(|_| Bad)?;
+                continue;
+            }
+            let text = line.strip_suffix(b"\n").unwrap_or(&line);
+            if !text.windows(key.len()).any(|w| w == key.as_bytes()) {
+                continue;
+            }
+            if let Some(value) = row(text)
+                && value.field("key").ok() == Some(Value::str(key))
+            {
+                return Ok(Some(value));
+            }
+        }
     }
 
     /// Only an absent stamp means the center has never been opened.

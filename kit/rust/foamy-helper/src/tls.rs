@@ -1,4 +1,4 @@
-// foamy-kit 0.17.1 dd0546f3d8d9467e3d8704348ea6b9394c48bfc00ebd5bada3223d379e1a38ae — do not edit; change foamy-kit and run sync
+// foamy-kit 0.18.1 dd0546f3d8d9467e3d8704348ea6b9394c48bfc00ebd5bada3223d379e1a38ae — do not edit; change foamy-kit and run sync
 //! TLS for helpers that make HTTPS requests (feature `tls`): one crypto
 //! provider and one trust store for every foamy helper.
 //!

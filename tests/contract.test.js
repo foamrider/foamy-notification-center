@@ -46,6 +46,8 @@ test('every subcommand prints exactly one JSON line', t => {
   assert.equal(f.out('clear'), '{"ok":true,"cleared":true}\n')
   assert.equal(f.out('clear', '1000'), '{"ok":true,"cleared":true}\n')
   assert.equal(f.out('list', '5'), '[]\n')
+  assert.equal(f.out('picture', '1-1', 'a'.repeat(64)), '{"ok":true,"file":"","copy":false,"edit":false,"revision":""}\n')
+  assert.equal(f.out('opened', '1-1', 'a'.repeat(64)), '{"ok":true,"removed":false,"cleaned":true}\n')
 })
 
 test('failures print {"ok":false,"error":…} and exit 1; unknown commands exit 64 without output', t => {
@@ -59,6 +61,19 @@ test('failures print {"ok":false,"error":…} and exit 1; unknown commands exit 
     [['remove', 'stock-' + 'a'.repeat(121)], 'invalid notification key'],
     [['clear', 'x'], 'clear cutoff must be a millisecond timestamp'],
     [['clear', '12345678901234567'], 'clear cutoff must be a millisecond timestamp'],
+    [['picture'], 'picture needs a key and a revision'],
+    [['picture', '1-1'], 'picture needs a key and a revision'],
+    [['picture', '1-1', 'a'.repeat(64), 'x'], 'picture needs a key and a revision'],
+    [['picture', '../x', 'a'.repeat(64)], 'invalid notification key'],
+    [['picture', '', 'a'.repeat(64)], 'invalid notification key'],
+    [['picture', '1-1', 'A'.repeat(64)], 'invalid revision'],
+    [['picture', '1-1', 'a'.repeat(63)], 'invalid revision'],
+    [['opened', '1-1'], 'opened needs a key and a revision'],
+    [['opened', '1-1', 'a'.repeat(64), 'x'], 'opened needs a key and a revision'],
+    [['opened', '../x', 'a'.repeat(64)], 'invalid notification key'],
+    [['opened', '1-1', 'a'.repeat(63)], 'invalid revision'],
+    [['opened', '1-1', 'A'.repeat(64)], 'invalid revision'],
+    [['opened', '1-1', ''], 'invalid revision'],
   ]) {
     const r = f.exec(args)
     assert.equal(r.status, 1, args.join(' '))
@@ -66,6 +81,13 @@ test('failures print {"ok":false,"error":…} and exit 1; unknown commands exit 
   }
   assert.equal(f.out('list', '10', 'q'.repeat(256)), '[]\n')
   assert.equal(f.out('remove', 'stock-' + 'a'.repeat(120)), `{"ok":true,"removed":"stock-${'a'.repeat(120)}","count":1}\n`)
+  // An archive that cannot be read is a failure, never "nothing to open".
+  fs.rmSync(f.file('archive.jsonl'), {force: true})
+  fs.mkdirSync(f.file('archive.jsonl'))
+  const unreadable = f.exec(['picture', '1-1', 'a'.repeat(64)])
+  assert.equal(unreadable.status, 1)
+  assert.equal(unreadable.stdout, JSON.stringify({ok: false, error: 'cannot read notification archive'}) + '\n')
+  fs.rmdirSync(f.file('archive.jsonl'))
   for (const args of [[], ['nonsense']]) {
     const r = f.exec(args)
     assert.equal(r.status, 64)
@@ -98,7 +120,8 @@ test('an ingested row has a fixed key order, keeps number literals and hashes it
     '"desktopEntry":"d","app":"Café\\u007f","appIcon":"slack","summary":"S","body":"B","image":"","preview":"","file":"",' +
     '"fileAction":"","glyph":"g","urgency":2.50,"timestamp":' + stamp + '}'
   assert.equal(lines[0], listed)
-  assert.equal(f.out('list'), '[' + listed + ']\n')
+  // The panel's copy adds the row's revision: the SHA-256 of its archive line.
+  assert.equal(f.out('list'), '[' + listed.slice(0, -1) + ',"revision":"' + sha(listed) + '"}]\n')
   // Unchanged source, unchanged archive (no rewrite, no re-ingest).
   const before = fs.statSync(f.file('archive.jsonl'), {bigint: true}).mtimeNs
   f.out('sync')
@@ -309,6 +332,22 @@ test('watch prints its events as fixed lines', async t => {
   const code = await new Promise(resolve => watch.on('close', resolve))
   assert.equal(code, 1)
   assert.equal(lines.at(-1), '{"ok":false,"error":"notification source changed; reconnecting"}')
+})
+
+// The panel hands a row's revision back with a click; rows it gets from the
+// watcher carry it as rows from `list` do.
+test('watch prints each archived row with its revision', async t => {
+  const f = fixture(t)
+  const stamp = Date.now() - 1000, key = `${stamp}-3`
+  fs.writeFileSync(path.join(f.source, `${key}.json`), `{"timestamp":${stamp},"app":"A","summary":"S"}`)
+  const lines = [], watch = helper.spawn(['watch'], {env: f.env})
+  let pending = ''
+  watch.stdout.on('data', chunk => { pending += chunk; let n; while ((n = pending.indexOf('\n')) >= 0) { lines.push(pending.slice(0, n)); pending = pending.slice(n + 1) } })
+  t.after(() => watch.kill())
+  const until = async fn => { const end = Date.now() + 5000; while (!fn()) { assert.ok(Date.now() < end, lines.join('\n')); await new Promise(r => setTimeout(r, 25)) } }
+  await until(() => lines.some(line => line.startsWith(`{"key":"${key}"`)))
+  const archived = f.read('archive.jsonl').split('\n')[0]
+  assert.equal(lines.find(line => line.startsWith(`{"key":"${key}"`)), archived.slice(0, -1) + ',"revision":"' + sha(archived) + '"}')
 })
 
 test('a stopped watcher finishes its step and ends with "notification watcher stopped"', async t => {

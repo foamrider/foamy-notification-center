@@ -233,8 +233,8 @@ ShellRoot {
       }
       function cleanup() { panel.close(); tryCompare(panel, "opened", false, roundTrip) }
       // The panel's error line shows `english`, then `norwegian` under Norwegian.
-      function speaks(english, norwegian) {
-        var line = findChild(panel.view, "notificationError")
+      function speaks(english, norwegian, lineName = "notificationError") {
+        var line = findChild(panel.view, lineName)
         tryCompare(line, "text", english, roundTrip)
         language.setText("no\n"); tryCompare(Kit.FoamyI18n, "language", "no", 10000)
         tryVerify(function() { return line.text === norwegian }, roundTrip, "the error line reads " + line.text + " in Norwegian")
@@ -427,8 +427,11 @@ ShellRoot {
         // A typed popup number saves through Foamy Notifications' endpoint.
         var row = control("popups-normalTimeoutSec"), duration = row.field
         tryVerify(function() { return !panel.popupSettingsLoading && row.enabled }, roundTrip)
-        duration.focusInput(); tryCompare(duration, "inputActiveFocus", true, roundTrip); keyClick(Qt.Key_A, Qt.ControlModifier)
-        keyClick(Qt.Key_1); keyClick(Qt.Key_2); keyClick(Qt.Key_Return)
+        duration.focusInput()
+        tryVerify(function() { return duration.inputActiveFocus && duration.Window.active }, roundTrip, "the number field owns keyboard input")
+        keyClick(Qt.Key_A, Qt.ControlModifier); keyClick(Qt.Key_1); keyClick(Qt.Key_2)
+        tryCompare(duration, "text", "12", roundTrip, "the typed timeout before saving")
+        keyClick(Qt.Key_Return)
         tryVerify(function() { return panel.popupSettings.normalTimeoutSec === 12 && root.config.plugins[0].normalTimeoutSec === 12 }, roundTrip)
         tryVerify(function() { return !panel.popupSettingsLoading && row.enabled }, roundTrip)
         // The field shows the value read back after a save from elsewhere.
@@ -544,15 +547,17 @@ ShellRoot {
         // The editor fails: the entry and the panel stay, and the panel says why.
         panel.activate(row)
         tryVerify(function() { return store.focusError.indexOf("Could not open the image") === 0 }, roundTrip)
-        tryVerify(function() { var line = findChild(panel.view, "notificationError"); return line !== null && line.visible && line.text.indexOf("Could not open the image") === 0 }, roundTrip, "the panel shows the error")
-        speaks("Could not open the image. Check that the file and its app are available, then try again.", "Kunne ikke åpne bildet. Sjekk at filen og appen den åpnes i er tilgjengelige, og prøv igjen.")
+        tryVerify(function() { var line = findChild(panel.view, "notificationActionError"); return line !== null && line.visible && line.text.indexOf("Could not open the image") === 0 }, roundTrip, "the panel shows the error")
+        speaks("Could not open the image. Check that the file and its app are available, then try again.", "Kunne ikke åpne bildet. Sjekk at filen og appen den åpnes i er tilgjengelige, og prøv igjen.", "notificationActionError")
         compare(store.entries.length, 1)
         compare(panel.opened, true)
         capture(control("notificationSearch").parent.parent.parent, "screenshot-open-error")
         writeFile(editorReady, "ready")
         panel.activate(row)
         tryCompare(panel, "opened", false, roundTrip)
-        compare(store.entries.length, 0)
+        // The unchanged original opened, so `opened` removes that row version.
+        tryVerify(function() { return store.entries.length === 0 }, roundTrip, "the opened screenshot's row is removed")
+        storedUntil(function(keys) { return keys.length === 0 }, "the opened screenshot's row is gone from the archive")
         } catch (error) { console.log("SETTINGS_FAILURE screenshot", error.message, error.stack); throw error }
       }
       // A shown NotificationRow whose entry is still listed (a removed card
@@ -662,7 +667,7 @@ FAKEBIN = {
     # Reaches only this run's shell (the harness root is next to FOAMY_OUT).
     "omarchy-shell": '#!/bin/sh\n[ "$1" = -q ] && shift\nexec qs ipc -n -p "${FOAMY_OUT%/out}/shell" call "$@"\n',
     # The editor 4.5 names and the opener prefers.
-    "omasnap": '#!/bin/bash\ngrep -q ready "$HOME/editor-ready" || exit 3\nprintf "%s" "$1" > "$HOME/editor-opened"\nsleep 1\n',
+    "omasnap": '#!/bin/bash\ngrep -q ready "$HOME/editor-ready" || exit 3\nprintf "%s" "${!#}" > "$HOME/editor-opened"\nsleep 1\n',
 }
 
 
@@ -717,7 +722,21 @@ for host in harness.available_hosts(what="settings-ui"):
         line for line in run.log.splitlines() if "WARN" in line and "/plugin/" in line and "/plugin/kit/" not in line
     ]
     passed = f"SETTINGS_UI {CASES + 1} passed 0 failed" in run.log
-    if run.ok and passed and not warnings and not run.host_commands() and len(saves) >= 3 and saves == double:
+    # The editor gets a private session input, which may already be cleaned
+    # up when the editor exits.
+    opened = run.base / "home/editor-opened"
+    opened = opened.read_text() if opened.exists() else ""
+    sessions = run.base / "home/.local/state/omarchy-notification-center/opened-images"
+    private_input = Path(opened).parent.parent == sessions and Path(opened).name == "input.png"
+    if (
+        run.ok
+        and passed
+        and private_input
+        and not warnings
+        and not run.host_commands()
+        and len(saves) >= 3
+        and saves == double
+    ):
         print(f"{host}: settings-ui passed ({len(saves)} center saves)")
         run.cleanup()
     else:
@@ -726,5 +745,6 @@ for host in harness.available_hosts(what="settings-ui"):
         print("\n".join(warnings))
         print("host commands ran:", *run.host_commands(), sep="\n  ")
         print("omarchy calls:", *double, sep="\n  ")
+        print("editor opened:", opened or "nothing")
         print(f"{host}: settings-ui FAILED; log and captures at {run.base}")
 sys.exit(status)

@@ -33,13 +33,15 @@ function privateHome() {
   return sandbox
 }
 
-// The real home (and XDG dirs inside it) never reach the helper.
+// The real home (and XDG dirs inside it) never reach the helper. A test's
+// own temporary home may lie inside the real one (TMPDIR under it): what
+// lies inside that temporary home stays.
 function isolated(env) {
   const out = { ...(env || process.env) }
-  const inside = value => value && (value === realHome || value.startsWith(realHome + "/"))
+  const within = (value, dir) => value && (value === dir || value.startsWith(dir + "/"))
   if (!out.HOME || out.HOME === realHome) out.HOME = privateHome()
   for (const name of ["XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"])
-    if (inside(out[name])) delete out[name]
+    if (within(out[name], realHome) && !within(out[name], out.HOME)) delete out[name]
   return out
 }
 
@@ -49,7 +51,18 @@ function command(args) {
 }
 
 module.exports = {
+  // Exercise the real opener with a stand-in for the independently tested
+  // editor supervisor. Both fake editors run entirely inside the fixture.
+  picturePlugin(dir) {
+    const bin = path.join(dir, "plugin", "bin")
+    fs.mkdirSync(path.join(bin, os.machine()), { recursive: true })
+    fs.symlinkSync(prefix()[0], path.join(bin, os.machine(), "foamy-notification-center-helper"))
+    fs.copyFileSync(path.join(root, "bin", "open-notification-image"), path.join(bin, "open-notification-image"))
+    fs.writeFileSync(path.join(bin, "edit-notification-image"), '#!/bin/bash\nif command -v omasnap >/dev/null; then exec omasnap "$1"; fi\nexec tensaku-edit "$1"\n', { mode: 0o700 })
+    return path.dirname(bin)
+  },
   command,
+  isolated,
   spawnSync(args, options = {}) {
     const [file, argv] = command(args)
     return childProcess.spawnSync(file, argv, { ...options, env: isolated(options.env) })

@@ -1,0 +1,5 @@
+#!/bin/bash
+# Entry point for Omarchy's two ordinary screenshot shortcuts.
+set -euo pipefail
+[[ $# == 0 ]] || exit 64
+exec "${BASH_SOURCE[0]%/*}/$HOSTTYPE/foamy-notification-center-helper" capture

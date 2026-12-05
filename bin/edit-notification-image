@@ -1,0 +1,115 @@
+#!/bin/bash
+# A user-launched editor outlives the click helper. Its exit status alone
+# cannot distinguish Save from Cancel: the completed export lives in output/.
+set -u
+umask 077
+[[ $# == 1 ]] || exit 64
+input=$1
+session=${input%/*}
+store=${NC_STORE:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-notification-center}
+root=$(realpath -e -- "$store/opened-images") || exit 1
+[[ ${session%/*} == "$root" && $input == "$session/input.png" ]] || exit 1
+[[ $(realpath -e -- "$input") == "$input" && -f $input && -O $input ]] || exit 1
+output=${root%/*}/recovered-edits/${session##*/}/output
+[[ $(realpath -e -- "$output") == "$output" && -d $output && -O $output && -O ${output%/*} ]] || exit 1
+[[ ! -L $session/edit.json && -f $session/edit.json && -O $session/edit.json ]] || exit 1
+helper=${BASH_SOURCE[0]%/*}/$HOSTTYPE/foamy-notification-center-helper
+# Lock the session record for as long as this launcher, the editor or any
+# process they start keeps this descriptor open. A later Edit at capacity
+# moves only unlocked sessions to recovered-edits/.
+exec {hold}<"$session/edit.json" || exit 1
+"$helper" hold-edit "$input" <&"$hold" || exit 1
+status=0
+if program=$(type -P omasnap); then
+  editor=omasnap
+  OMASNAP_SCREENSHOT_DIR="$output" "$helper" edit-omasnap "$program" "$input" || status=$?
+elif command -v tensaku-edit >/dev/null; then
+  editor=tensaku-edit
+  tensaku-edit "$input" || status=$?
+else
+  exit 127
+fi
+lang=en
+language_file=${OMARCHY_LANGUAGE_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/language}
+if [[ -r $language_file ]]; then
+  IFS= read -r -n 32 lang <"$language_file" || :
+fi
+case $lang in
+  no* | nb* | nn*)
+    question='Vil du erstatte denne filen med det redigerte skjermbildet?'
+    replace='Erstatt filen'
+    separate='Behold redigert kopi'
+    saved='Skjermbildet er oppdatert'
+    previous='Forrige versjon'
+    filename='Originalfil'
+    copy='Redigert kopi'
+    recovered='Gjenopprettet fil'
+    receipt_warning='Neste redigering krever bekreftelse.'
+    kept='Redigert skjermbilde lagret separat'
+    problem='Kunne ikke fullføre redigeringen. Sjekk filene her.'
+    ;;
+  *)
+    question='Replace this file with the edited screenshot?'
+    replace='Replace file'
+    separate='Keep edited copy'
+    saved='Screenshot updated'
+    previous='Previous version'
+    filename='Original path'
+    copy='Edited copy'
+    recovered='Recovered file'
+    receipt_warning='The next edit will require confirmation.'
+    kept='Edited screenshot saved separately'
+    problem='Could not finish the screenshot edit. Check the files here.'
+    ;;
+esac
+
+notice() {
+  local body
+  body=$(jq -nr --arg text "$2" '$text | @html') || return 1
+  timeout -k 1 4 omarchy-notification-send --app-name 'Notification Center' "$1" "$body"
+}
+finish() {
+  # The editor itself has no deadline. Each operation after it exits is finite.
+  timeout -k 1 20 "$helper" finish-edit "$input" "$editor" "$status" "$@"
+}
+failure() {
+  notice "$problem" "$session"$'\n'"$output"
+  exit 1
+}
+finalize() {
+  # A supervisor error can leave a live editor. Preserve its working files.
+  [[ $editor != omasnap || $status != 125 ]] || failure
+  reply=$(finish) || failure
+  if destination=$(jq -er '.confirm | strings | select(startswith("/"))' <<<"$reply"); then
+    token=$(jq -er '.token | strings | select(test("^[a-f0-9]{64}$"))' <<<"$reply") || failure
+    decision=keep
+    # The user sees the exact destination. Closing the dialog or having no
+    # dialog available keeps the export in the private recovery directory.
+    if command -v zenity >/dev/null && timeout -k 1 300 zenity --question --no-markup --default-cancel \
+      --title="Notification Center" --text="$question"$'\n\n'"$destination" --ok-label="$replace" --cancel-label="$separate"; then
+      decision=replace
+    fi
+    reply=$(finish "$decision" "$token") || failure
+  fi
+  jq -e '.ok == true' <<<"$reply" >/dev/null || failure
+  if locations=$(jq -er --arg previous "$previous" --arg original "$filename" --arg copy "$copy" --arg recovered "$recovered" --arg warning "$receipt_warning" '
+      [ (if .original then $original + "\n" + .original else empty end),
+        (if .previous then $previous + "\n" + .previous else empty end),
+        (if .kept then $copy + "\n" + .kept else empty end),
+        (.recovery[]? | $recovered + "\n" + .),
+        (if .receiptWarning == true then $warning else empty end) ] | select(length > 0) | join("\n\n")
+    ' <<<"$reply"); then
+    if jq -e '.saved == true' <<<"$reply" >/dev/null; then
+      notice "$saved" "$locations" || exit 1
+    else
+      notice "$kept" "$locations" || exit 1
+    fi
+  fi
+}
+if ((status != 0)); then
+  # The opener checks for immediate failure before releasing the application.
+  # Return the editor error even if cleanup or a recovery notice takes longer.
+  finalize </dev/null >/dev/null 2>&1 &
+  exit "$status"
+fi
+finalize

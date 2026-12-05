@@ -1,4 +1,4 @@
-// foamy-kit 0.17.1 d69e33644ccf8d2deacbe064d1b6e0e73e78597bb8593223f1ed6efd7bf35bc6 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.18.1 d69e33644ccf8d2deacbe064d1b6e0e73e78597bb8593223f1ed6efd7bf35bc6 — do not edit; change foamy-kit and run sync
 //! Network streams with an absolute deadline.
 //!
 //! A socket timeout (`set_read_timeout`) bounds each blocking call, not an

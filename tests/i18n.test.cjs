@@ -53,7 +53,7 @@ test('every error the panel shows from the service or a text field has a catalog
       for (const match of line.matchAll(/"((?:[^"\\]|\\.)*)"/g)) if (match[1].includes(' ')) errors.set(match[1], file);
     }
   };
-  scan('Service.qml', /\b(focus|load|removal|dnd|snooze)Error = |\blistFailed\("/);
+  scan('Service.qml', /\b(focus|load|removal|dnd|snooze|approvals)Error = |\blistFailed\("/);
   const service = errors.size;
   assert.ok(service >= 12, `found only ${service} service errors`);
   // The search field's paste errors (kit SafeTextField), shown on the same line.
@@ -87,6 +87,16 @@ test('every text a kit field asks the plugin catalog for has an entry', () => {
   for (const [text, file] of texts) {
     assert.ok(Object.hasOwn(I.en, text), `${file}: "${text}" is not in en.json`);
     assert.ok(Object.hasOwn(I.no, text), `${file}: "${text}" is not in no.json`);
+  }
+});
+
+test('every message Foamy Notifications reports about its always-allowed commands has a catalog entry', () => {
+  // The settings page shows the reply's `error` through FoamyI18n.t.
+  const Model = require('./qml-process.cjs').loadJs('Model.js');
+  assert.equal(Model.FOAMY_APPROVALS_ERRORS.length, 4);
+  for (const error of Model.FOAMY_APPROVALS_ERRORS) {
+    assert.ok(Object.hasOwn(I.en, error), `"${error}" is not in en.json`);
+    assert.ok(Object.hasOwn(I.no, error), `"${error}" is not in no.json`);
   }
 });
 

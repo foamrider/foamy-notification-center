@@ -215,11 +215,6 @@ pub fn is_path(text: &str) -> bool {
     text.starts_with("file:///") || text.starts_with('/')
 }
 
-/// `${text#file://}`.
-pub fn strip_file_url(text: &str) -> &str {
-    text.strip_prefix("file://").unwrap_or(text)
-}
-
 /// The file a sender image (`appIcon`, `image`) names: a `file://` URL's path
 /// percent-decoded, as foamy-notifications writes it (`as_uri`: a space is
 /// `%20`, other letters their UTF-8 bytes) and reads it (`local_image`); a
@@ -359,6 +354,63 @@ pub fn preview_source(action: &str) -> String {
     grep_preview(action)
 }
 
+/// Retain only the fixed picture operation, never an archived command.
+pub fn image_action(default: &str, actions: &Value, file: &str) -> String {
+    if let Some(Value::Arr(args)) = json::parse(default.as_bytes(), json::Dialect::Jq)
+        && let [Value::Str(command), Value::Str(path)] = args.as_slice()
+        && matches!(command.as_str(), "xdg-open" | "/usr/bin/xdg-open")
+        && sender_path(path) == file
+    {
+        if screenshot_buttons(actions, &Value::Arr(args), file) {
+            "screenshot-buttons".into()
+        } else {
+            "view-image".into()
+        }
+    } else {
+        screenshot_action(default, file)
+    }
+}
+
+/// Omasnap --notify uses Open as the card action, and two localized buttons.
+/// Only their fixed meaning survives ingest. Never reopen a sender's recent document.
+fn screenshot_buttons(actions: &Value, open: &Value, file: &str) -> bool {
+    let parsed;
+    let actions = if let Value::Str(raw) = actions {
+        if raw.len() > 8192 {
+            return false;
+        }
+        parsed = json::parse(raw.as_bytes(), json::Dialect::Jq);
+        parsed.as_ref()
+    } else {
+        Some(actions)
+    };
+    let Some(Value::Arr(items)) = actions else {
+        return false;
+    };
+    let [first, second] = items.as_slice() else {
+        return false;
+    };
+    if first.field("argv").ok().as_ref() != Some(open) {
+        return false;
+    }
+    let Ok(Value::Arr(edit)) = second.field("argv") else {
+        return false;
+    };
+    let (editor, named) = match edit.as_slice() {
+        [editor, named] => (editor, named),
+        [editor, flag, Value::Str(id), named]
+            if flag == &Value::str("--recent")
+                && id.len() == 32
+                && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            (editor, named)
+        }
+        _ => return false,
+    };
+    matches!(editor, Value::Str(s) if matches!(s.as_str(), "omasnap" | "/usr/bin/omasnap"))
+        && named == &Value::str(file)
+}
+
 /// `screenshot_action`: "edit-screenshot" for the standard two-argument
 /// Omasnap / Tensaku vector that names `file`, else "" (one line per JSON
 /// value in `action`, as jq printed them).
@@ -375,8 +427,12 @@ pub fn screenshot_action(action: &str, file: &str) -> String {
         .map(|value| match value {
             Value::Arr(items) if items.len() == 2 => {
                 let editor = matches!(&items[0], Value::Str(s) if editors.contains(&s.as_str()));
-                let named = matches!(&items[1], Value::Str(s) if s.strip_prefix("file://").unwrap_or(s) == file);
-                if editor && named && !file.is_empty() { "edit-screenshot" } else { "" }
+                let named = matches!(&items[1], Value::Str(s) if sender_path(s) == file);
+                if editor && named && !file.is_empty() {
+                    "edit-screenshot"
+                } else {
+                    ""
+                }
             }
             _ => "",
         })
@@ -390,13 +446,17 @@ fn local_time(seconds: i64, nanos: i64) -> String {
     // 32-bit time64 transition, which does not apply here.
     #[allow(deprecated)]
     let time = seconds as libc::time_t;
-    // SAFETY: an all-zero `tm` is a valid value of this plain C struct.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers refer to live, properly aligned locals.
-    let converted = unsafe { libc::localtime_r(&time, &mut tm) };
-    if converted.is_null() {
+    // SAFETY: an all-zero `tm` is a valid value of this plain C struct (its
+    // integers are zero and its `tm_zone` pointer is null), and both pointers
+    // given to `localtime_r` refer to live, properly aligned locals that
+    // outlive the call.
+    let converted = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        (!libc::localtime_r(&time, &mut tm).is_null()).then_some(tm)
+    };
+    let Some(tm) = converted else {
         return format!("{seconds}.{nanos:09}");
-    }
+    };
     let offset = tm.tm_gmtoff;
     let (sign, offset) = if offset < 0 {
         ('-', -offset)
@@ -418,17 +478,16 @@ fn local_time(seconds: i64, nanos: i64) -> String {
     )
 }
 
-/// `stat -Lc '%d:%i:%s:%y:%z'` of a path, with its newline, or None.
-pub fn stat_line(path: &str) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some(format!(
+/// `stat -Lc '%d:%i:%s:%y:%z'` of the sender metadata, with its newline.
+pub fn stat_line(meta: &std::fs::Metadata) -> String {
+    format!(
         "{}:{}:{}:{}:{}\n",
         meta.dev(),
         meta.ino(),
         meta.size(),
         local_time(meta.mtime(), meta.mtime_nsec()),
         local_time(meta.ctime(), meta.ctime_nsec())
-    ))
+    )
 }
 
 #[cfg(test)]

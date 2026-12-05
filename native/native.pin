@@ -5,7 +5,7 @@
 crate native
 binary foamy-notification-center-helper
 toolchain 1.99.1
-kit 0.17.1
-source 95d5d7a347fd69552aa7ec7087079c949fb617ed496d2d449f8fcb9818c938d6
-57becbfbf5579d5291c3ecff6530dd9b71f99578459e504f21414d05d88e3ce1  bin/aarch64/foamy-notification-center-helper
-60da0c01bd99025982601485a76f1bf2c0ac222e8c7e23d69ff2dd8770ace244  bin/x86_64/foamy-notification-center-helper
+kit 0.18.1
+source ba7dc1144782fe30339b35cb03283e687d24e56002ebfb0069848272490c49f3
+5d3f6bf19bd6684909d246ad4b8990584ae272847ac77b19f1a707e6074380b1  bin/aarch64/foamy-notification-center-helper
+aa36f84df899318b39dcfe7487786828213855884aa287214045af689640bcc0  bin/x86_64/foamy-notification-center-helper

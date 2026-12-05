@@ -155,6 +155,10 @@ Ui.Panel {
     peerSaveError = ""
     peerLastFailed = null
     reloadPopupPreferences()
+    if (store) {
+      store.approvalsError = ""
+      store.refreshApprovedCommands()
+    }
     if (settingsPane)
       settingsPane.resetScroll()
     Qt.callLater(function () {
@@ -356,6 +360,9 @@ Ui.Panel {
   // builds a bar per monitor, and a Process in here would be one watcher
   // per screen: unread and clear would stick to whichever copy you clicked.
   readonly property var store: Plugin.ServiceRegistry.instance
+  // A late screenshot result belongs to the panel visit that started it.
+  property var actionVisit: ({})
+  readonly property var screenshotTarget: store && store.screenshotTarget && store.screenshotTarget.visit === actionVisit ? store.screenshotTarget : null
 
   onStoreChanged: {
     // Let dependent bindings and the row model finish initializing first.
@@ -638,13 +645,13 @@ Ui.Panel {
     if (!row || clickAction === "Nothing")
       return
     if (store)
-      store.focusNotification(row, clickAction === "Auto")
+      store.focusNotification(row, clickAction === "Auto", "", root.actionVisit)
   }
 
   // A button Foamy Notifications can still press (number keys on the cursor's row).
   function pressAction(row, index) {
     if (store)
-      store.pressAction(row, index)
+      store.pressAction(row, index, root.actionVisit)
   }
   function pressCursorAction(index) {
     if (!rowsCurrent || cursorOnSettings || cursorIndex < 0 || cursorIndex >= rows.length || rows[cursorIndex].kind !== "message")
@@ -658,7 +665,8 @@ Ui.Panel {
 
   onOpenedChanged: {
     // Action feedback belongs to this panel visit, not the persistent archive.
-    if (store)
+    actionVisit = ({})
+    if (store && !store.screenshotTarget)
       store.focusError = ""
     if (!opened) {
       if (header)
@@ -1039,7 +1047,7 @@ Ui.Panel {
             x: FoamyStyle.padding
             width: parent.width - FoamyStyle.padding * 2
             textFormat: Text.PlainText
-            text: keyCatcher.search.pasteError ? root.tr(keyCatcher.search.pasteError) : (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (root.store.focusError || root.store.loadError || root.store.removalError || root.store.seenError)) : "")
+            text: keyCatcher.search.pasteError ? root.tr(keyCatcher.search.pasteError) : (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (!root.store.screenshotTarget && root.store.focusError) || root.store.loadError || root.store.removalError || root.store.seenError) : "")
             visible: text !== ""
             color: FoamyPalette.onSurface(FoamyPalette.error)
             font.family: root.fontFamily
@@ -1199,7 +1207,8 @@ Ui.Panel {
                       onPointerHovered: function (scenePosition) {
                         root.pointerHovered(scenePosition)
                       }
-                      actions: root.store && root.store.liveActions[entry.key] ? root.store.liveActions[entry.key] : []
+                      actions: entry.fileAction === "screenshot-buttons" ? [root.tr("Open"), root.tr("Edit")] : root.store && root.store.liveActions[entry.key] ? root.store.liveActions[entry.key] : []
+                      actionError: root.screenshotTarget && root.screenshotTarget.key === entry.key && root.screenshotTarget.revision === (entry.revision || "") ? root.tr(root.store.focusError) : ""
                       actionsEnabled: !!root.store && !root.store.pressingAction
                       onClicked: root.activate(entry)
                       onActionRequested: function (index) {
@@ -1254,6 +1263,15 @@ Ui.Panel {
             popupInstalled: root.popupPluginInstalled
             popupAvailable: root.popupPluginInstalled && root.popupSettingsAvailable
             loading: root.popupSettingsLoading
+            approvalsAvailable: !!root.store && root.store.foamyApproves
+            approvals: root.store ? root.store.approvedCommands : ({
+                state: "loading",
+                commands: []
+              })
+            approvalsError: root.store ? root.store.approvalsError : ""
+            onRemoveApproval: function (argv) {
+              root.store.removeApprovedCommand(argv)
+            }
             page: settingsPane
             onSave: function (scope, key, value) {
               root.savePreference(scope, key, value)
