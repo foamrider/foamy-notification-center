@@ -26,7 +26,7 @@ Item {
   // panel decides whether it moved (see Panel.pointerHovered).
   signal pointerHovered(point scenePosition)
 
-  implicitHeight: Math.max(Style.space(root.compact ? 32 : 44), labels.implicitHeight + Style.space(root.compact ? 8 : 20))
+  implicitHeight: Math.max(Style.space(root.compact ? 32 : 44), dismiss.implicitHeight + 2 * dismiss.anchors.rightMargin, labels.implicitHeight + Style.space(root.compact ? 8 : 20))
   readonly property bool expandable: group.entries.length > 1
   readonly property string storeImages: "file://" + (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy-notification-center/images/"
   readonly property string iconSource: {

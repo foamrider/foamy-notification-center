@@ -42,7 +42,7 @@ import harness  # foamy-kit's preview/harness.py
 
 PLUGIN = Path(__file__).resolve().parents[1]
 # Test functions in SHELL; QtTest's count at completion includes one entry of its own.
-CASES = 19
+CASES = 20
 
 SHELL = r"""
 import QtQuick
@@ -501,6 +501,20 @@ ShellRoot {
         mouseMove(panel.view, 1, 1)
       }
 
+      function test_compact_stack_dismiss_hover_has_clearance() {
+        panel.settings = ({compact: true})
+        openThreeStacks()
+        var header = rowItem(0)
+        var headerButton = findChild(header, "notificationStackDismiss")
+        mouseMove(headerButton, headerButton.width / 2, headerButton.height / 2)
+        waitUntil(function() { return headerButton.hovered }, "the stack dismiss button highlights under the pointer")
+        var tile = headerButton.mapToItem(header, 0, 0)
+        var inset = Style.space(6)
+        check(tile.y >= inset && header.height - tile.y - headerButton.height >= inset
+              && header.width - tile.x - headerButton.width >= inset, "the compact stack leaves space around the dismiss highlight")
+        mouseMove(panel.view, 1, 1)
+      }
+
       // The pointer can reach a dismiss button without entering its row
       // anew: the button itself takes the cursor from the keys, stays under
       // the pointer, and a click dismisses.
@@ -856,11 +870,15 @@ SAVE = "bar set foamy.notification-center keepDays 9 --json"
 DIM_RED = KIT / "tests/fixtures/themes/dim-red.toml"
 EDGE = "function test_critical_edge_reads_on_each_fill("
 assert SHELL.count("function test_") == CASES and EDGE in SHELL, "CASES no longer counts the test functions"
-# Exercise the screenshot footer and the critical edge on the light surface too.
+# Exercise the screenshot footer, critical edge and compact dismiss button on the light surface too.
 LIGHT_SHELL = SHELL.replace("function test_", "function off_").replace(EDGE.replace("test_", "off_"), EDGE)
 LIGHT_SHELL = LIGHT_SHELL.replace("function off_saved_screenshot_actions(", "function test_saved_screenshot_actions(")
+LIGHT_SHELL = LIGHT_SHELL.replace(
+    "function off_compact_stack_dismiss_hover_has_clearance(",
+    "function test_compact_stack_dismiss_hover_has_clearance(",
+)
 # Each run: its theme, its shell, its cases and the saves its cases make.
-RUNS = (("dim-red", DIM_RED, SHELL, CASES, [SAVE, SAVE]), ("light", "light", LIGHT_SHELL, 2, []))
+RUNS = (("dim-red", DIM_RED, SHELL, CASES, [SAVE, SAVE]), ("light", "light", LIGHT_SHELL, 3, []))
 
 status = 0
 for host in harness.available_hosts(what="panel-ui"):
