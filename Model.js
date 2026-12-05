@@ -89,13 +89,13 @@ function parseApprovedCommands(text) {
 // (bin/open-notification-image);
 // no path from here is ever opened. Archived sender commands never run;
 // `fileAction` is a fixed intent.
-function fileCommand(row) {
+function fileCommand(row, intent) {
   if (!row || typeof row.preview !== "string" || typeof row.key !== "string") return null
   // The row version shown here, so the helper answers for it only.
   if (typeof row.revision !== "string" || !/^[0-9a-f]{64}$/.test(row.revision)) return null
   var file = row.preview.slice(0, 8) === "file:///" ? row.preview.slice(7) : ""
-  if (!file.endsWith("/images/" + row.key + "-preview.png")) return null
-  return [row.fileAction === "edit-screenshot" ? "edit-screenshot" : "view-image", row.key, row.revision]
+  if (!file.endsWith("/images/" + row.key + "-preview.png") && !intent) return null
+  return [intent || (row.fileAction === "edit-screenshot" ? "edit-screenshot" : "view-image"), row.key, row.revision]
 }
 
 function unreadState(entries, lastSeen) {

@@ -8,17 +8,18 @@
 //! whole process group. SVG is rendered by librsvg from standard input in an
 //! empty working directory, so it cannot reach neighbouring files.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use foamy_helper::child::Bounded;
+use foamy_helper::fs::{ensure_private_dir, read_file_limited, write_atomic};
 use foamy_helper::process::Resource;
-use rustix::fs::{FileType, OFlags};
+use rustix::fs::OFlags;
 
 use crate::text;
 
@@ -27,7 +28,7 @@ pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 const READ_DEADLINE: Duration = Duration::from_secs(5);
 const MIME_DEADLINE: Duration = Duration::from_secs(2);
 const CONVERT_DEADLINE: Duration = Duration::from_secs(5);
-/// Rereading an original for a click; the opener runs under a 5 s timeout.
+/// Time allowed to read the original for a click.
 const CHECK_DEADLINE: Duration = Duration::from_secs(2);
 /// `ulimit -v 524288` (KiB) and `ulimit -f 10240` (KiB).
 const ADDRESS_SPACE: u64 = 524_288 * 1024;
@@ -50,7 +51,7 @@ fn regular(path: &str) -> bool {
 /// instead of blocking), within the deadline. A read that does not finish in
 /// time is abandoned.
 fn read_sender(path: &str, limit: u64, flags: OFlags, deadline: Duration) -> Option<Vec<u8>> {
-    read_regular_file(path, limit, flags, deadline, false)
+    read_regular_file(path, limit, flags, deadline, false).map(|(bytes, _)| bytes)
 }
 
 /// [`read_sender`]; with `one_link`, a file with more than one hard link is
@@ -61,34 +62,32 @@ fn read_regular_file(
     flags: OFlags,
     deadline: Duration,
     one_link: bool,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Metadata)> {
     let (send, receive) = mpsc::channel();
     let path = path.to_string();
     thread::spawn(move || {
-        let read = || -> std::io::Result<Vec<u8>> {
+        let read = || -> std::io::Result<(Vec<u8>, Metadata)> {
             let file = OpenOptions::new()
                 .read(true)
                 .custom_flags((flags | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
                 .open(&path)?;
-            let stat = rustix::fs::fstat(&file)?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-                || (one_link && stat.st_nlink != 1)
-            {
+            let stat = file.metadata()?;
+            if !stat.is_file() || (one_link && stat.nlink() != 1) {
                 return Err(std::io::ErrorKind::InvalidInput.into());
             }
             let mut data = Vec::new();
             file.take(limit).read_to_end(&mut data)?;
-            Ok(data)
+            Ok((data, stat))
         };
         let _ = send.send(read());
     });
     receive.recv_timeout(deadline).ok()?.ok()
 }
 
-/// The SHA-256 of an original picture as a click finds it: a regular file
+/// Verified bytes and identity of the same open picture: a regular file
 /// that is not a symbolic link and has no other hard link (which could name
 /// an archived copy outside the store), within the size bound ingest reads.
-pub fn original_digest(path: &str) -> Option<String> {
+pub fn verified_original(path: &str, digest: &str) -> Option<(Vec<u8>, Metadata)> {
     read_regular_file(
         path,
         MAX_IMAGE_BYTES + 1,
@@ -96,8 +95,7 @@ pub fn original_digest(path: &str) -> Option<String> {
         CHECK_DEADLINE,
         true,
     )
-    .filter(|data| data.len() as u64 <= MAX_IMAGE_BYTES)
-    .map(|data| text::sha256_hex(&data))
+    .filter(|(bytes, _)| bytes.len() as u64 <= MAX_IMAGE_BYTES && text::sha256_hex(bytes) == digest)
 }
 
 fn write_private(path: &str, data: &[u8]) -> std::io::Result<()> {
@@ -143,23 +141,291 @@ fn which(program: &str) -> bool {
     })
 }
 
+fn raster_coder(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("PNG"),
+        "image/jpeg" => Some("JPEG"),
+        "image/gif" => Some("GIF"),
+        "image/webp" => Some("WEBP"),
+        "image/bmp" | "image/x-ms-bmp" => Some("BMP"),
+        "image/vnd.microsoft.icon" | "image/x-icon" => Some("ICO"),
+        _ => None,
+    }
+}
+
+/// The extra pixel-cache budget is for large, 8-bit, non-interlaced truecolor
+/// screenshots only. This is an admission check, not validation: the PNG coder
+/// must still decode and re-encode the image under the usual process limits.
+fn large_screenshot(bytes: &[u8]) -> bool {
+    let Some(header) = bytes.get(..29) else {
+        return false;
+    };
+    if &header[..16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+        || !matches!(&header[24..], [8, 2 | 6, 0, 0, 0])
+    {
+        return false;
+    }
+    let width = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+    let height = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
+    (1..=8192).contains(&width)
+        && (1..=8192).contains(&height)
+        && (4 * 1024 * 1024..=5120 * 2160).contains(&(width * height))
+}
+
+// A full-size PNG may be larger than the 5 MiB compressed sender image.
+// Each cache is limited to 16 files (or 16 editor sessions) it made, under
+// the store lock; `open_cache` retires old entries.
+pub(super) const MAX_OPEN_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_OPEN_FILES: usize = 16;
+
+pub fn viewer_file(store: &Path, png: &[u8]) -> io::Result<PathBuf> {
+    viewer_file_with_lease(store, png, crate::replace_screenshot::read_lease)
+}
+
+pub(super) fn viewer_file_with_lease(
+    store: &Path,
+    png: &[u8],
+    read_lease: fn(&File) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let dir = store.join("viewed-images");
+    ensure_private_dir(&dir)?;
+    let hash = text::sha256_hex(png);
+    // A viewer may save back to a path it was handed. Keep that file at its
+    // name and look for a separate, verified snapshot of the archived bytes.
+    let mut free = Vec::new();
+    for slot in 1..=MAX_OPEN_FILES {
+        let name = if slot == 1 {
+            format!("{hash}.png")
+        } else {
+            format!("{hash}-{slot}.png")
+        };
+        let dest = dir.join(name);
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if meta.is_file() && reuse_viewer_snapshot(&dest, png, read_lease)? {
+                    return Ok(dest);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => free.push(dest),
+            Err(e) => return Err(e),
+        }
+    }
+    // Search all existing slots before allocating space or evicting a snapshot.
+    if !free.is_empty() {
+        crate::open_cache::viewer_room(&dir, MAX_OPEN_FILES)?;
+    }
+    for dest in free {
+        match publish_viewer_snapshot(&dest, png) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::StorageFull.into())
+}
+
+fn reuse_viewer_snapshot(
+    dest: &Path,
+    png: &[u8],
+    read_lease: fn(&File) -> io::Result<()>,
+) -> io::Result<bool> {
+    let file = match File::options()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
+        .open(dest)
+    {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.len() != png.len() as u64
+        || meta.mode() & 0o7777 != 0o400
+        || meta.nlink() != 1
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || !crate::open_cache::viewer_lease(read_lease(&file))?
+    {
+        return Ok(false);
+    }
+    let mut data = Vec::with_capacity(png.len());
+    (&file).take(png.len() as u64 + 1).read_to_end(&mut data)?;
+    if data != png || crate::replace_screenshot::check_lease(&file).is_err() {
+        return Ok(false);
+    }
+    let current = match fs::symlink_metadata(dest) {
+        Ok(current) => current,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if (
+        current.dev(),
+        current.ino(),
+        current.mode(),
+        current.nlink(),
+    ) != (meta.dev(), meta.ino(), meta.mode(), 1)
+    {
+        return Ok(false);
+    }
+    file.set_modified(SystemTime::now())?;
+    Ok(true)
+}
+
+pub(super) fn publish_viewer_snapshot(dest: &Path, png: &[u8]) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let dir = dest.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let temp = dir.join(format!(
+        ".snapshot-{}",
+        text::sha256_hex(&crate::capture_receipt::random()?)
+    ));
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .open(&temp)?;
+    let publication = file
+        .write_all(png)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            renameat_with(CWD, &temp, CWD, dest, RenameFlags::NOREPLACE).map_err(io::Error::from)
+        });
+    if let Err(error) = publication {
+        let original = file.metadata()?;
+        drop(file);
+        crate::open_cache::remove_verified(&temp, |_, current| {
+            Ok((
+                current.dev(),
+                current.ino(),
+                current.ctime(),
+                current.ctime_nsec(),
+            ) == (
+                original.dev(),
+                original.ino(),
+                original.ctime(),
+                original.ctime_nsec(),
+            ))
+        })?;
+        return Err(error);
+    }
+    File::open(dir)?.sync_all()
+}
+
+pub fn editor_file(
+    store: &Path,
+    png: &[u8],
+    original: &Path,
+    digest: &str,
+    metadata: &Metadata,
+) -> io::Result<PathBuf> {
+    let dir = store.join("opened-images");
+    ensure_private_dir(&dir)?;
+    crate::open_cache::editor_room(store, &dir, MAX_OPEN_FILES)?;
+    let name = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let session = dir.join(name);
+    fs::DirBuilder::new().mode(0o700).create(&session)?;
+    let input = session.join("input.png");
+    let ready = write_atomic(&input, png, 0o600)
+        .and_then(|()| crate::save_back::prepare(store, original, digest, metadata, &input));
+    if let Err(error) = ready {
+        // The directory has not been handed to the editor yet.
+        fs::remove_dir_all(session)?;
+        return Err(error);
+    }
+    Ok(input)
+}
+
 impl Images<'_> {
-    /// `resize_preview`: converts `source` (a private copy) into the PNG `dest`.
-    fn convert(&self, coder: &str, source: &str, dest: &str) -> bool {
+    fn decoder(&self, large_png: bool) -> Option<Bounded> {
         if !which("magick") {
-            return false;
+            return None;
         }
-        let policy = Path::new(self.policy_dir).join("policy.xml");
-        if File::open(&policy).is_err() {
-            return false;
+        let base = Path::new(self.policy_dir);
+        File::open(base.join("policy.xml")).ok()?;
+        let mut command = Bounded::new("magick");
+        if large_png {
+            let screenshot = base.join("screenshot");
+            File::open(screenshot.join("policy.xml")).ok()?;
+            // Use one complete PNG-only policy. ImageMagick versions differ on
+            // which memory limit wins when two configuration directories set it.
+            command = command
+                .env("MAGICK_CONFIGURE_PATH", screenshot)
+                // Strip ancillary metadata, including the PNG timestamp that
+                // -strip leaves behind. RGB color-key transparency is pixel data.
+                .args([
+                    "-regard-warnings",
+                    "-define",
+                    "png:exclude-chunk=all",
+                    "-define",
+                    "png:include-chunk=tRNS",
+                ]);
+        } else {
+            command = command.env("MAGICK_CONFIGURE_PATH", base);
         }
+        Some(
+            command
+                .timeout(CONVERT_DEADLINE)
+                .rlimit(Resource::Core, 0)
+                .rlimit(Resource::As, ADDRESS_SPACE)
+                .rlimit(Resource::Fsize, FILE_SIZE),
+        )
+    }
+
+    /// Only these raster coders can read a click. Both identification and
+    /// conversion consume the same private bytes taken from the open file.
+    pub fn normalize_click(&self, bytes: Vec<u8>, cached: bool) -> Option<Vec<u8>> {
+        let coder = if cached {
+            "PNG"
+        } else {
+            let kind = Bounded::new("file")
+                .args(["-b", "--mime-type", "-"])
+                .stdin(bytes.clone())
+                .max_output(256)
+                .timeout(MIME_DEADLINE)
+                .run()
+                .ok()?;
+            if !kind.success() {
+                return None;
+            }
+            raster_coder(kind.stdout_lossy().trim())?
+        };
+        let large_png = !cached && coder == "PNG" && large_screenshot(&bytes);
+        let mut command =
+            self.decoder(large_png)?
+                .args([&format!("{coder}:-[0]"), "-auto-orient", "-strip"]);
+        if large_png {
+            // Re-encode with the decoded bit depth and color type. Choosing a
+            // palette or adding an alpha channel requires another full-size cache.
+            command = command.args(["-define", "png:format=png00"]);
+        }
+        let converted = command
+            .arg("PNG:-")
+            .stdin(bytes)
+            .max_output(MAX_OPEN_BYTES as usize)
+            .run()
+            .ok()?;
+        (converted.success() && !converted.stdout.is_empty()).then_some(converted.stdout)
+    }
+
+    /// `resize_preview`: converts `source` (a private copy) into the PNG `dest`.
+    fn convert(&self, coder: &str, source: &str, dest: &str, large_png: bool) -> bool {
+        let Some(command) = self.decoder(large_png) else {
+            return false;
+        };
         let output = format!("PNG:{dest}");
-        let command = Bounded::new("magick")
-            .env("MAGICK_CONFIGURE_PATH", self.policy_dir)
-            .timeout(CONVERT_DEADLINE)
-            .rlimit(Resource::Core, 0)
-            .rlimit(Resource::As, ADDRESS_SPACE)
-            .rlimit(Resource::Fsize, FILE_SIZE);
         let ran = if coder == "RSVG" {
             let Some(scratch) = scratch_dir() else {
                 return false;
@@ -209,18 +475,20 @@ impl Images<'_> {
 
     /// [`Images::copy`], with the SHA-256 of exactly the sender bytes it
     /// read and converted; both "" when the image is not accepted.
-    pub fn accept(&self, source: &str, key: &str, slot: &str) -> (String, String) {
+    pub fn accept(&self, source: &str, key: &str, slot: &str) -> (String, String, String) {
         let source = text::sender_path(source);
         if !regular(&source) {
-            return (String::new(), String::new());
+            return (String::new(), String::new(), String::new());
         }
         let dest = format!("{}/{key}-{slot}.png", self.dir);
         let temp = format!("{dest}.tmp");
         let resized = format!("{dest}.resized");
         let mut digest = String::new();
+        let mut large_png = false;
         let copied = read_sender(&source, MAX_IMAGE_BYTES + 1, OFlags::empty(), READ_DEADLINE)
             .filter(|data| data.len() as u64 <= MAX_IMAGE_BYTES)
             .is_some_and(|data| {
+                large_png = slot == "preview" && large_screenshot(&data);
                 digest = text::sha256_hex(&data);
                 write_private(&temp, &data).is_ok()
             });
@@ -233,22 +501,24 @@ impl Images<'_> {
                 .filter(|out| out.success())
                 .map(|out| text::cmdsub(&out.stdout_lossy()))
                 .unwrap_or_default();
-            let coder = match mime.as_str() {
-                "image/png" => "PNG",
-                "image/jpeg" => "JPEG",
-                "image/gif" => "GIF",
-                "image/webp" => "WEBP",
-                "image/bmp" | "image/x-ms-bmp" => "BMP",
-                "image/vnd.microsoft.icon" | "image/x-icon" => "ICO",
-                "image/svg+xml" if slot != "preview" => "RSVG",
-                _ => "",
-            };
+            let coder =
+                raster_coder(&mime).unwrap_or(if mime == "image/svg+xml" && slot != "preview" {
+                    "RSVG"
+                } else {
+                    ""
+                });
             if !coder.is_empty()
-                && self.convert(coder, &temp, &resized)
+                && self.convert(coder, &temp, &resized, large_png && coder == "PNG")
+                && let Ok(preview_digest) = if slot == "preview" {
+                    read_file_limited(Path::new(&resized), MAX_IMAGE_BYTES)
+                        .map(|png| text::sha256_hex(&png))
+                } else {
+                    Ok(String::new())
+                }
                 && fs::rename(&resized, &dest).is_ok()
             {
                 let _ = fs::remove_file(&temp);
-                return (format!("file://{dest}"), digest);
+                return (format!("file://{dest}"), digest, preview_digest);
             }
         }
         eprintln!(
@@ -256,7 +526,7 @@ impl Images<'_> {
         );
         let _ = fs::remove_file(&temp);
         let _ = fs::remove_file(&resized);
-        (String::new(), String::new())
+        (String::new(), String::new(), String::new())
     }
 
     /// `archive_image`: sender files are normalized; only plain theme names

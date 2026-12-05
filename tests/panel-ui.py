@@ -42,7 +42,7 @@ import harness  # foamy-kit's preview/harness.py
 
 PLUGIN = Path(__file__).resolve().parents[1]
 # Test functions in SHELL; QtTest's count at completion includes one entry of its own.
-CASES = 18
+CASES = 19
 
 SHELL = r"""
 import QtQuick
@@ -87,6 +87,7 @@ ShellRoot {
     property bool snoozeBusy: false
     property string snoozeError: ""
     property string focusError: ""
+    property var screenshotTarget: null
     property string seenError: ""
     property string removalError: ""
     property double lastSeen: 0
@@ -101,7 +102,12 @@ ShellRoot {
     property int pages: 0
     property int dndToggles: 0
     function refreshLiveActions() {}
-    function pressAction(row, index) {}
+    property int actionIndex: -1
+    function pressAction(row, index, visit) {
+      actionIndex = index
+      focusError = ""
+      screenshotTarget = {key: row.key, revision: row.revision, visit: visit}
+    }
     // Foamy's always-allowed commands (Service.qml): none from this stand-in.
     property bool foamyApproves: false
     property var approvedCommands: ({ state: "loading", commands: [] })
@@ -296,6 +302,56 @@ ShellRoot {
         waitUntil(function() { return panel.opened }, "toggle opens the panel")
         IpcRegistry.call("foamy.notification-center", "close", [])
         waitUntil(function() { return !panel.opened }, "close closes it")
+      }
+
+      function test_saved_screenshot_actions() {
+        var rows = shell.entries(2, true)
+        for (var row of rows) {
+          row.fileAction = "screenshot-buttons"
+          row.revision = "a".repeat(64)
+        }
+        panel.settings = ({panelWidth: FoamyPalette.lightTheme ? 420 : 360})
+        store.show(rows)
+        openPanel()
+        waitUntil(function() { return shows("Edit") && shows("Open") }, "both archived actions are visible")
+        var footer = findChild(panel.view, "notificationRowActions")
+        var buttons = Array.from(footer.children).filter(function(child) { return child.objectName === "notificationRowAction" })
+        same(buttons.length, 2, "the saved screenshot has two actions")
+        waitForRendering(panel.view)
+        waitUntil(function() {
+          var bottom = buttons[1].mapToItem(panel.view, 0, buttons[1].height).y
+          return buttons[1].width > 0 && buttons[1].height > 0 && bottom <= panel.view.height
+        }, "the footer is inside the open panel")
+        mouseClick(buttons[1], buttons[1].width / 2, buttons[1].height / 2)
+        same(store.actionIndex, 1, "the second button requests Edit")
+        store.focusError = "Couldn’t edit the original. Showing the saved preview."
+        var card = footer.parent
+        var line = findChild(card, "notificationActionError")
+        waitUntil(function() { return line && line.visible && line.text === store.focusError }, "Edit explains the fallback on the clicked card")
+        var header = findChild(panel.view, "notificationError")
+        check(!header.visible && texts(panel.view).filter(function(t) { return t === store.focusError }).length === 1,
+              "the explanation appears only on this card")
+        check(line.y >= footer.y + footer.height && line.y + line.height <= card.height, "the message fits below the buttons")
+        check(Qt.colorEqual(line.color, FoamyPalette.onSurface(FoamyPalette.error)), "the message uses the theme error color")
+        same(line.Accessible.role, Accessible.AlertMessage, "the message is an accessible alert")
+        var clicked = store.screenshotTarget.key
+        store.show(rows.map(function(r) { return r.key === clicked ? Object.assign({}, r, {revision: "b".repeat(64)}) : r }))
+        waitUntil(function() { return !shows(store.focusError) }, "a replacement notification does not inherit the message")
+        store.show(rows)
+        panel.keyCatcher.forceActiveFocus()
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Down)
+        var cursor = panel.cursorIndex
+        keyClick(Qt.Key_1)
+        same(store.actionIndex, 0, "the keyboard retries Open")
+        store.focusError = "Couldn’t open this screenshot. The original and saved preview are unavailable."
+        waitUntil(function() { return shows(store.focusError) }, "the keyboard action shows its error")
+        check(panel.keyCatcher.activeFocus && panel.cursorIndex === cursor, "the error leaves keyboard focus on the same row")
+        closePanel()
+        openPanel()
+        store.focusError = "Couldn’t open this screenshot. The original and saved preview are unavailable."
+        check(!shows(store.focusError), "a late result from the previous visit stays out of the reopened panel")
+        store.focusError = ""
       }
 
       function test_loading_empty_and_error_lines() {
@@ -800,11 +856,11 @@ SAVE = "bar set foamy.notification-center keepDays 9 --json"
 DIM_RED = KIT / "tests/fixtures/themes/dim-red.toml"
 EDGE = "function test_critical_edge_reads_on_each_fill("
 assert SHELL.count("function test_") == CASES and EDGE in SHELL, "CASES no longer counts the test functions"
-# The light run has only the edge case: in the kit's light theme the critical
-# row, not the header, is the strictest fill.
+# Exercise the screenshot footer and the critical edge on the light surface too.
 LIGHT_SHELL = SHELL.replace("function test_", "function off_").replace(EDGE.replace("test_", "off_"), EDGE)
+LIGHT_SHELL = LIGHT_SHELL.replace("function off_saved_screenshot_actions(", "function test_saved_screenshot_actions(")
 # Each run: its theme, its shell, its cases and the saves its cases make.
-RUNS = (("dim-red", DIM_RED, SHELL, CASES, [SAVE, SAVE]), ("light", "light", LIGHT_SHELL, 1, []))
+RUNS = (("dim-red", DIM_RED, SHELL, CASES, [SAVE, SAVE]), ("light", "light", LIGHT_SHELL, 2, []))
 
 status = 0
 for host in harness.available_hosts(what="panel-ui"):

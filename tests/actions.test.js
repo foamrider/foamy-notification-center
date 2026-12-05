@@ -179,7 +179,7 @@ test("without Foamy's approval gate a click never asks Foamy to run a command",(
  assert.equal(state.invokingDefault,false)
  const picture=focusService();picture.foamyApproves=false
  picture.focusNotification({key:"100-1",app:"omarchy-action",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",fileAction:"edit-screenshot",execArgv:'["unsafe"]',revision:SHOWN})
- assert.deepEqual(Array.from(picture.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/open-notification-image","edit-screenshot","100-1",SHOWN])
+ assert.deepEqual(Array.from(picture.focusProc.command),["timeout","--kill-after=1s","20s","bash","/plugin/bin/open-notification-image","edit-screenshot","100-1",SHOWN])
 })
 test("a click Foamy is checking closes the panel like a run and opens nothing else",()=>{
  const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"})
@@ -290,16 +290,16 @@ test("a focus command that can't start runs the next fallback, then reports the 
  })
 
 
-test("live image actions win; expired screenshots use the screenshot editor and other pictures use the viewer", () => {
+test("live sender actions win for other pictures and their expired rows use the viewer", () => {
  const copy="/state with spaces/images/100-1-preview.png"
- for (const [fileAction, intent] of [["edit-screenshot", "edit-screenshot"], ["", "view-image"], ["arbitrary command", "view-image"]]) {
+ for (const [fileAction, intent] of [["", "view-image"], ["arbitrary command", "view-image"]]) {
   const row = {key:"100-1",app:"omarchy-action",file:"/tmp/image with spaces.png",preview:"file://"+copy,fileAction,execArgv:'["unsafe"]',revision:SHOWN}
   const live = focusService(); live.focusNotification(row)
   live.focusProc.running=false; live.finishFocus(0,0,"invoked")
   assert.equal(live.completed,1); assert.equal(live.removed.length,0)
   const expired = focusService(); expired.focusNotification(row)
   expired.focusProc.running=false; expired.finishFocus(0,0,"unavailable")
-  assert.deepEqual(Array.from(expired.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/open-notification-image",intent,"100-1",SHOWN])
+  assert.deepEqual(Array.from(expired.focusProc.command),["timeout","--kill-after=1s","20s","bash","/plugin/bin/open-notification-image",intent,"100-1",SHOWN])
   assert.equal(expired.removed.length,0)
   // The opener names the row version it opened; the removal goes through
   // `opened`, which removes only that version. Other output removes nothing.
@@ -324,11 +324,82 @@ test("live image actions win; expired screenshots use the screenshot editor and 
   }
  }
 })
+test("screenshot cards and both buttons open the clicked revision without a peer command", () => {
+ const row={key:"100-1",app:"Screenshot",fileAction:"screenshot-buttons",preview:"file:///s/images/100-1-preview.png",revision:SHOWN}
+ for(const [index,intent] of [[null,"view-image"],[0,"view-image"],[1,"edit-screenshot"]]) {
+  const state=focusService()
+  const visit={}
+  if(index===null) state.focusNotification(row,true,"",visit); else state.pressAction(row,index,visit)
+  assert.deepEqual(Array.from(state.focusProc.command.slice(4)),["/plugin/bin/open-notification-image",intent,row.key,SHOWN])
+  if(index===1) {
+   state.focusProc.running=false; state.finishFocus(0,0,"edit-preview")
+   assert.match(state.focusError,/Showing the saved preview/)
+   assert.equal(state.screenshotTarget?.visit,visit,"the panel that started Edit can display the message")
+   assert.equal(state.screenshotTarget.key,row.key)
+   assert.equal(state.screenshotTarget.revision,SHOWN)
+   assert.equal(state.completed,0); assert.equal(state.openedProc.running,false)
+   state.pressAction({...row,preview:""},1)
+   state.focusProc.running=false; state.finishFocus(4,0,"revision "+SHOWN)
+   assert.match(state.focusError,/No saved preview/)
+   assert.equal(state.completed,0); assert.equal(state.openedProc.running,false)
+  }
+ }
+})
+test("an ordinary archived image focuses its app if the image cannot open", () => {
+ const row={key:"100-1",app:"Photo",fileAction:"view-image",preview:"file:///s/images/100-1-preview.png",revision:SHOWN}
+ for(const code of [2,4]) {
+  const state=focusService(); state.focusNotification(row)
+  assert.equal(state.focusProc.command[4],"/plugin/bin/open-notification-image")
+  state.focusProc.running=false; state.finishFocus(code,0,"revision "+SHOWN)
+  assert.equal(state.focusProc.command[4],"/plugin/bin/focus-notification-app")
+  assert.equal(state.focusError,"")
+ }
+})
+test("a full screenshot cache keeps the row and tells the user to try again", () => {
+ const state=focusService()
+ state.pressAction({key:"100-1",app:"Screenshot",fileAction:"screenshot-buttons",preview:"",revision:SHOWN},1)
+ state.focusProc.running=false; state.finishFocus(6,0,"")
+ assert.match(state.focusError,/image cache is full/)
+ assert.equal(state.openedProc.running,false); assert.equal(state.completed,0)
+})
+test("an unavailable file lease keeps the screenshot and gives a recovery action", () => {
+ const state=focusService()
+ state.pressAction({key:"100-1",app:"Screenshot",fileAction:"screenshot-buttons",preview:"",revision:SHOWN},0)
+ state.focusProc.running=false; state.finishFocus(7,0,"")
+ assert.match(state.focusError,/file leases are unavailable/)
+ assert.equal(state.openedProc.running,false); assert.equal(state.completed,0)
+})
+test("a full-size preparation failure explains why the preview opened and keeps the screenshot", () => {
+ for(const index of [0,1]) {
+  const state=focusService()
+  state.pressAction({key:"100-1",app:"Screenshot",fileAction:"screenshot-buttons",preview:"",revision:SHOWN},index)
+  state.focusProc.running=false; state.finishFocus(0,0,"full-size-preview")
+  assert.match(state.focusError,/full-size screenshot/)
+  assert.equal(state.openedProc.running,false)
+  assert.equal(state.completed,0)
+ }
+})
+test("explicit screenshot Open retains the row when no picture can be opened", () => {
+ const row={key:"100-1", app:"Screenshot", fileAction:"screenshot-buttons", preview:"",revision:SHOWN}
+ for(const code of [2,4]) {
+  const state=focusService()
+  state.pressAction(row,0)
+  state.focusProc.running=false
+  state.finishFocus(code,0,"revision "+SHOWN)
+  assert.match(state.focusError,/original and saved preview are unavailable/)
+  assert.equal(state.focusProc.running,false)
+  assert.equal(state.openedProc.running,false)
+  assert.equal(state.completed,0)
+ }
+ const state=focusService()
+ state.pressAction({...row,revision:""},0)
+ assert.match(state.focusError,/original and saved preview are unavailable/)
+ assert.equal(state.focusProc.running,false)
+})
 test("failed image open retains history for retry, including exit code 3", () => {
  for(const code of [1,3,124,127]) {
   const state=focusService(); state.focusNotification({key:"100-1",app:"omarchy-action",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",fileAction:"edit-screenshot",revision:SHOWN})
-  state.focusProc.running=false; state.finishFocus(1,0,"")
-  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/open-notification-image","edit-screenshot","100-1",SHOWN])
+  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","20s","bash","/plugin/bin/open-notification-image","edit-screenshot","100-1",SHOWN])
   state.focusProc.running=false; state.finishFocus(code,0,"")
   assert.equal(state.removed.length,0); assert.equal(state.completed,0); assert.match(state.focusError,/Could not open the image/)
  }
@@ -606,13 +677,13 @@ function pictureStore(temp,store=path.join(temp,"a store"),named=path.join(store
   picture(key,fields={}) {
    const copy=path.join(images,`${key}-preview.png`)
    fs.writeFileSync(copy,"normalized copy")
-   rows.push({key,imageFormat:1,timestamp:Date.now(),app:"omarchy-action",preview:`file://${named}/${key}-preview.png`,file:"",fileAction:"edit-screenshot",...fields})
+   rows.push({key,imageFormat:1,timestamp:Date.now(),app:"omarchy-action",preview:`file://${named}/${key}-preview.png`,file:"",fileAction:"edit-screenshot",previewDigest:sha("normalized copy"),...fields})
    fs.writeFileSync(path.join(store,"archive.jsonl"),rows.map(row=>JSON.stringify(row)).join("\n")+"\n")
    return copy
   } }
 }
 
-test("the opener opens the original only while it is unchanged, else the accepted copy for viewing, else nothing; it takes no path", async t => {
+test("the opener gives programs private snapshots, selects a cached preview for changed originals, and takes no path", async t => {
  // Canonical, as the helper names an original.
  const temp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"notification-image-open-")))
  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
@@ -702,7 +773,19 @@ test("the opener opens the original only while it is unchanged, else the accepte
  const bin=path.join(temp,"bin");fs.mkdirSync(bin)
  for(const name of ["sleep","setsid","jq"]) fs.symlinkSync("/usr/bin/"+name,path.join(bin,name))
  for(const program of ["omasnap","xdg-open"]) fs.writeFileSync(path.join(bin,program),`#!/bin/bash\nprintf "%s\\n%s" ${program} "$1" > "$MARKER"\nexit "\${OPEN_CODE:-0}"\n`,{mode:0o755})
- const helper=path.join(__dirname,"../bin/open-notification-image")
+ const helper=path.join(require("./helper.cjs").picturePlugin(temp),"bin/open-notification-image")
+ // Synthetic image processors keep this path-selection test independent of ImageMagick.
+ fs.writeFileSync(path.join(bin,"file"),'#!/bin/bash\n/usr/bin/cat >/dev/null; echo image/png\n',{mode:0o755})
+ fs.writeFileSync(path.join(bin,"magick"),'#!/bin/bash\n/usr/bin/cat; printf " normalized"\n',{mode:0o755})
+ const snapshot = data => path.join(store,"viewed-images",p.sha(data)+".png")
+ const full = snapshot("original picture normalized"), cached = snapshot("normalized copy")
+ const openedEditor = () => {
+  const [name, input] = opened().split("\n")
+  assert.equal(name,"omasnap")
+  assert.equal(path.dirname(path.dirname(input)),path.join(store,"opened-images"))
+  assert.equal(path.basename(input),"input.png")
+  assert.equal(fs.readFileSync(input,"utf8"),"original picture normalized")
+ }
  const run=(args,extra={})=>{
   fs.rmSync(marker,{force:true})
   return spawnSync("/usr/bin/bash",[helper,...args],{cwd:temp,env:{...process.env,HOME:temp,PATH:bin,MARKER:marker,NC_STORE:store,...extra},encoding:"utf8",timeout:4000})
@@ -711,13 +794,13 @@ test("the opener opens the original only while it is unchanged, else the accepte
  // A click hands over the revision the panel shows (from `list`).
  const shown=p.revisions()
  const click=(intent,key,extra)=>run([intent,key,shown.get(key)||SHOWN],extra)
- assert.equal(click("view-image","100-1").status,0);assert.equal(opened(),`xdg-open\n${file}`)
- assert.equal(click("edit-screenshot","100-1").status,0);assert.equal(opened(),`omasnap\n${file}`)
+ assert.equal(click("view-image","100-1").status,0);assert.equal(opened(),`xdg-open\n${full}`)
+ assert.equal(click("edit-screenshot","100-1").status,0);openedEditor()
  for(const key of ["100-2","100-3","100-4","100-5","100-6","100-7","100-12","100-13","100-14","100-15","100-16",
   "100-18","100-19","100-20","100-21","100-22","100-23","100-24","100-26","100-27","100-28","100-30","100-33"]) {
   for(const intent of ["edit-screenshot","view-image"]) {
    const result=click(intent,key)
-   assert.equal(result.status,0,`${key} ${result.stderr}`);assert.equal(opened(),`xdg-open\n${p.copy(key)}`,`${key} ${intent}`)
+   assert.equal(result.status,0,`${key} ${result.stderr}`);assert.equal(opened(),`xdg-open\n${cached}`,`${key} ${intent}`)
   }
  }
  for(const key of ["100-8","100-9","100-10","100-11","100-99"]) {
@@ -728,20 +811,20 @@ test("the opener opens the original only while it is unchanged, else the accepte
  const revisions=new Map()
  const directory=fs.openSync(originals,"r");t.after(()=>fs.closeSync(directory))
  const picture=key=>{
-  const result=require("./helper.cjs").spawnSync(["picture",key,shown.get(key)||SHOWN],{cwd:temp,env:{...process.env,HOME:temp,NC_STORE:store},encoding:"utf8",
+  const result=require("./helper.cjs").spawnSync(["picture",key,shown.get(key)||SHOWN],{cwd:temp,env:{...process.env,HOME:temp,NC_STORE:store,PATH:bin},encoding:"utf8",
    stdio:["ignore","pipe","pipe",directory]})
   assert.equal(result.status,0,result.stderr)
   const {revision,...reply}=JSON.parse(result.stdout)
   assert.match(revision,reply.file?/^[0-9a-f]{64}$/:/^$/,key);revisions.set(key,revision)
   return reply
  }
- assert.deepEqual(picture("100-1"),{ok:true,file,copy:false,edit:true})
- assert.deepEqual(picture("100-17"),{ok:true,file:notShot,copy:false,edit:false})
- for(const key of ["100-31","100-32"]) assert.deepEqual(picture(key),{ok:true,file,copy:false,edit:true},key)
- assert.equal(click("edit-screenshot","100-31").status,0);assert.equal(opened(),`omasnap\n${file}`)
- assert.equal(click("edit-screenshot","100-17").status,0);assert.equal(opened(),`xdg-open\n${notShot}`)
+ assert.deepEqual(picture("100-1"),{ok:true,file:full,copy:false,edit:false})
+ assert.deepEqual(picture("100-17"),{ok:true,file:full,copy:false,edit:false})
+ for(const key of ["100-31","100-32"]) assert.deepEqual(picture(key),{ok:true,file:full,copy:false,edit:false},key)
+ assert.equal(click("edit-screenshot","100-31").status,0);openedEditor()
+ assert.equal(click("edit-screenshot","100-17").status,0);assert.equal(opened(),`xdg-open\n${full}`)
  for(const key of ["100-2","100-15","100-18","100-19","100-20","100-21","100-22","100-23","100-24","100-26","100-27","100-28","100-29","100-30","100-33"])
-  assert.deepEqual(picture(key),{ok:true,file:p.copy(key),copy:true,edit:false},key)
+  assert.deepEqual(picture(key),{ok:true,file:cached,copy:true,edit:false},key)
  assert.deepEqual(picture("100-99"),{ok:true,file:"",copy:false,edit:false})
  assert.equal(new Set(revisions.values()).size,revisions.size)
  for(const [key,revision] of revisions) if(revision) assert.equal(revision,shown.get(key),key)
@@ -810,7 +893,7 @@ test("picture finds its row past an oversized archive line without buffering the
   {env:{...process.env,HOME:temp,NC_STORE:p.store},encoding:"utf8",timeout:30000})
  assert.equal(result.status,0,result.stderr+result.stdout)
  const {revision,...reply}=JSON.parse(result.stdout)
- assert.deepEqual(reply,{ok:true,file:copy,copy:true,edit:false});assert.equal(revision,shown)
+ assert.deepEqual(fs.readFileSync(reply.file),fs.readFileSync(copy));assert.equal(reply.copy,true);assert.equal(reply.edit,false);assert.equal(revision,shown)
 })
 
 // A row of exactly 1 MiB (without its newline) is read; one byte longer is
@@ -826,14 +909,15 @@ test("picture reads an archive row of exactly 1 MiB and skips a longer one", t =
   fs.writeFileSync(archive,JSON.stringify(row)+"\n");assert.equal(fs.statSync(archive).size,length+1)
   const result=helper.spawnSync(["picture","100-1",p.revisions().get("100-1")],{env:{...process.env,HOME:temp,NC_STORE:p.store},encoding:"utf8"})
   assert.equal(result.status,0,result.stderr)
-  assert.equal(JSON.parse(result.stdout).file,found?p.copy("100-1"):"",name)
+  const output=JSON.parse(result.stdout).file
+  if(found) assert.deepEqual(fs.readFileSync(output),fs.readFileSync(p.copy("100-1")),name); else assert.equal(output,"",name)
  }
 })
 
 // The helper names the copy by its canonical path: a store path from the
 // environment with an empty component (XDG_STATE_HOME ending in "/") would
 // make the opener refuse it.
-test("the copy opens when XDG_STATE_HOME ends in a slash", t => {
+test("the viewer snapshot opens when XDG_STATE_HOME ends in a slash", t => {
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),"notification-picture-state-"))
  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
  const state=path.join(temp,"state"),store=path.join(state,"omarchy-notification-center")
@@ -843,7 +927,7 @@ test("the copy opens when XDG_STATE_HOME ends in a slash", t => {
  const env={...process.env,HOME:temp,XDG_STATE_HOME:state+"/"};delete env.NC_STORE
  const shown=p.revisions().get("100-1"),result=helper.spawnSync(["picture","100-1",shown],{env,encoding:"utf8"})
  assert.equal(result.status,0,result.stderr)
- const copy=path.join(fs.realpathSync(p.images),"100-1-preview.png")
+ const copy=path.join(fs.realpathSync(store),"viewed-images",p.sha("normalized copy")+".png")
  assert.equal(JSON.parse(result.stdout).file,copy)
  const bin=path.join(temp,"bin"),marker=path.join(temp,"opened");fs.mkdirSync(bin)
  for(const name of ["sleep","setsid","jq"]) fs.symlinkSync("/usr/bin/"+name,path.join(bin,name))
@@ -873,10 +957,13 @@ test("the opener refuses a reply it cannot open as named, checking bytes in the 
  const plugin=path.join(temp,"plugin/bin"),opener=path.join(plugin,"open-notification-image")
  fs.mkdirSync(path.join(plugin,hosttype),{recursive:true})
  fs.copyFileSync(path.join(__dirname,"../bin/open-notification-image"),opener)
- fs.writeFileSync(path.join(plugin,hosttype,"foamy-notification-center-helper"),'#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\n[[ $# -eq 3 && $1 == picture && $2 == 100-1 && $3 == '+SHOWN+' ]] || exit 9\nif [[ -n ${REPLY_FILE:-} ]]; then /usr/bin/cat "$REPLY_FILE"; else printf "%s\\n" "$REPLY_JSON"; fi\nexit "${HELPER_EXIT:-0}"\n',{mode:0o755})
+ fs.writeFileSync(path.join(plugin,hosttype,"foamy-notification-center-helper"),'#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\n[[ $# -eq 4 && $1 == picture && $2 == 100-1 && $4 == edit-screenshot && $3 == '+SHOWN+' ]] || exit 9\nif [[ -n ${REPLY_FILE:-} ]]; then /usr/bin/cat "$REPLY_FILE"; else printf "%s\\n" "$REPLY_JSON"; fi\nexit "${HELPER_EXIT:-0}"\n',{mode:0o755})
+ fs.writeFileSync(path.join(plugin,"edit-notification-image"),'#!/bin/bash\nexec omasnap "$1"\n',{mode:0o755})
  const files=path.join(temp,"files");fs.mkdirSync(path.join(files,"sub"),{recursive:true})
  const picture=name=>{ const file=path.join(files,name); fs.writeFileSync(file,"picture"); return file }
- const plain=picture("plain.png"),upper=picture("UPPER.GIF"),c1=picture("next\u0085line.png"),tab=picture("tab\tname.png")
+ fs.mkdirSync(path.join(files,"opened-images","1-1"),{recursive:true})
+ fs.mkdirSync(path.join(files,"viewed-images"))
+ const plain=picture("opened-images/1-1/input.png"),viewed=picture("viewed-images/"+SHOWN+".png"),c1=picture("next\u0085line.png"),tab=picture("tab\tname.png")
  picture("notes.txt");fs.symlinkSync(plain,path.join(files,"link.png"));fs.mkdirSync(path.join(files,"folder.png"))
  const bin=path.join(temp,"bin"),marker=path.join(temp,"opened"),calls=path.join(temp,"calls");fs.mkdirSync(bin)
  for(const name of ["sleep","setsid","jq"]) fs.symlinkSync("/usr/bin/"+name,path.join(bin,name))
@@ -886,14 +973,18 @@ test("the opener refuses a reply it cannot open as named, checking bytes in the 
  let stdout=""
  const run=(reply,extra={},key="100-1",options={})=>{
   fs.rmSync(marker,{force:true})
-  const result=spawnSync("/usr/bin/bash",[opener,"edit-screenshot",key,SHOWN],{env:{...process.env,HOME:temp,PATH:bin,MARKER:marker,CALLS:calls,LC_ALL:"C",
+  const result=spawnSync("/usr/bin/bash",[opener,"edit-screenshot",key,SHOWN],{env:{...process.env,HOME:temp,PATH:bin,MARKER:marker,CALLS:calls,LC_ALL:"C",NC_STORE:files,
    REPLY_JSON:typeof reply==="string"?reply:JSON.stringify({ok:true,copy:false,edit:true,revision,...reply}),...extra},encoding:"utf8",timeout:4000,...options})
   stdout=result.stdout
   return [result.status,fs.existsSync(marker)?fs.readFileSync(marker,"utf8"):"nothing"]
  }
  assert.deepEqual(run({file:plain}),[0,`omasnap\n${plain}\nC`])
  // A copy never goes to an editor, even if the reply allowed it.
- assert.deepEqual(run({file:plain,copy:true}),[0,`xdg-open\n${plain}\nC`])
+ assert.deepEqual(run({file:viewed,copy:true}),[0,`xdg-open\n${viewed}\nC`])
+ const alternate=picture("viewed-images/"+SHOWN+"-2.png")
+ assert.deepEqual(run({file:alternate,copy:true}),[0,`xdg-open\n${alternate}\nC`])
+ const outsideSlots=picture("viewed-images/"+SHOWN+"-17.png")
+ assert.deepEqual(run({file:outsideSlots,copy:true}),[2,"nothing"])
  for(const file of ["relative.png",path.join(files,"notes.txt"),path.join(files,"sub")+"/../plain.png",
   files+"/./plain.png",path.join(files,"link.png"),path.join(files,"folder.png"),
   // An empty component: Qt reads `//dir/…` as a host and `///…` as no file.
@@ -909,25 +1000,24 @@ test("the opener refuses a reply it cannot open as named, checking bytes in the 
  // A file the opener may not read.
  const unreadable=picture("unreadable.png");fs.chmodSync(unreadable,0)
  assert.deepEqual(run({file:unreadable}),[2,"nothing"])
- for(const file of ["",path.join(files,"missing.png")]) assert.deepEqual(run({file},{},"100-1"),[4,"nothing"],file)
+ for(const file of ["",path.join(files,"opened-images","2-2","input.png")]) assert.deepEqual(run({file},{},"100-1"),[4,"nothing"],file)
  // Opening nothing, it names the row version the helper answered for, for
  // the app focus that follows; without a row, none.
+ assert.deepEqual(run(JSON.stringify({ok:false,error:"image cache is full"}),{HELPER_EXIT:"1"}),[6,"nothing"])
+ assert.deepEqual(run(JSON.stringify({ok:false,error:"image cache leases unavailable"}),{HELPER_EXIT:"1"}),[7,"nothing"])
  assert.deepEqual(run({file:"relative.png"}),[2,"nothing"]);assert.equal(stdout,`revision ${revision}\n`)
  assert.deepEqual(run({file:""}),[4,"nothing"]);assert.equal(stdout,`revision ${revision}\n`)
  assert.deepEqual(run({file:"",revision:""}),[4,"nothing"]);assert.equal(stdout,"")
  assert.deepEqual(run({file:plain}),[0,`omasnap\n${plain}\nC`]);assert.equal(stdout,`original ${revision}\n`)
- assert.deepEqual(run({file:plain,copy:true}),[0,`xdg-open\n${plain}\nC`]);assert.equal(stdout,"copy\n")
+ assert.deepEqual(run({file:viewed,copy:true}),[0,`xdg-open\n${viewed}\nC`]);assert.equal(stdout,"edit-preview\n")
+ assert.deepEqual(run({file:viewed,copy:true,edit:false,fullSizeUnavailable:true}),[0,`xdg-open\n${viewed}\nC`]);assert.equal(stdout,"full-size-preview\n")
  // Another revision than the one the panel showed: the row changed since,
  // and nothing opens (a file with it is a broken reply).
  const other="f".repeat(64)
  assert.deepEqual(run({file:"",revision:other}),[5,"nothing"]);assert.equal(stdout,"")
  for(const copy of [false,true]) assert.deepEqual(run({file:plain,copy,revision:other}),[1,"nothing"])
- // The /proc and /dev rule is for originals: a copy is the helper's own file
- // in its store, wherever that is.
- const shm=fs.mkdtempSync("/dev/shm/notification-image-");t.after(()=>fs.rmSync(shm,{recursive:true,force:true}))
- const shmCopy=path.join(shm,"100-1-preview.png");fs.writeFileSync(shmCopy,"picture")
- assert.deepEqual(run({file:shmCopy,copy:true}),[0,`xdg-open\n${shmCopy}\nC`])
- assert.deepEqual(run({file:shmCopy}),[2,"nothing"])
+ // Even a readable valid PNG outside the helper's private output directories is refused.
+ assert.deepEqual(run({file:picture("sender.png"),copy:true}),[2,"nothing"])
  // Only one object of the documented shape, whose path has no control
  // character (the substitution must not drop NUL or a trailing newline).
  const valid={ok:true,file:plain,copy:false,edit:true,revision}
@@ -963,7 +1053,7 @@ test("the opener refuses a reply it cannot open as named, checking bytes in the 
  assert.ok(fs.existsSync(path.join(locales,"tr_TR.UTF-8")),`localedef could not make tr_TR.UTF-8: ${made.stderr}`)
  const turkish={LOCPATH:locales,LC_ALL:"tr_TR.UTF-8"}
  assert.equal(spawnSync("/usr/bin/bash",["-c","x=I; printf %s \"${x,,}\""],{env:{...process.env,...turkish},encoding:"utf8"}).stdout,"ı")
- assert.deepEqual(run({file:upper},turkish),[0,`omasnap\n${upper}\ntr_TR.UTF-8`])
+ assert.deepEqual(run({file:plain},turkish),[0,`omasnap\n${plain}\ntr_TR.UTF-8`])
  assert.deepEqual(run({file:c1},turkish),[1,"nothing"])
  // A key or intent that is not ASCII is refused before the helper runs, also
  // where the locale's ranges ([A-Za-z], [0-9]) take in é, ı or Arabic digits.
@@ -976,6 +1066,12 @@ test("the opener refuses a reply it cannot open as named, checking bytes in the 
   for(const locale of [english,turkish]) assert.deepEqual(run({file:plain},locale,key),[2,"nothing"],key)
  }
  assert.equal(fs.existsSync(calls),false,"the helper ran for a key that is not ASCII")
+ const collated=picture("viewed-images/"+SHOWN+"-２.png")
+ assert.deepEqual(run({file:collated,copy:true},english),[2,"nothing"])
+ const session="opened-images/１-１"
+ fs.mkdirSync(path.join(files,session))
+ assert.deepEqual(run({file:picture(session+"/input.png")},english),[2,"nothing"])
+ assert.deepEqual(run({file:alternate,copy:true},english),[0,`xdg-open\n${alternate}\n${english.LC_ALL}`])
 })
 
 // Opening the copy must not delete it: the real opener's reply goes through
@@ -986,13 +1082,15 @@ test("a click that opens the archived copy keeps the row and its copy; one that 
  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
  const p=pictureStore(temp),original=path.join(temp,"shot.png")
  fs.writeFileSync(original,"original picture")
- const changedCopy=p.picture("100-1",{file:original,fileDigest:p.sha("changed since")})
+ const changedCopy=p.picture("100-1",{file:original,fileDigest:p.sha("changed since"),fileAction:""})
  const unchangedCopy=p.picture("100-2",{file:original,fileDigest:p.sha("original picture"),fileAction:""})
  // A row whose copy is gone: the opener opens nothing (exit 4) and the app is focused.
- fs.rmSync(p.picture("100-3",{file:original,fileDigest:p.sha("original picture")}))
+ fs.rmSync(p.picture("100-3",{file:original,fileDigest:p.sha("original picture"),fileAction:""}))
  const bin=path.join(temp,"bin");fs.mkdirSync(bin)
  for(const name of ["timeout","bash","sleep","setsid","jq"]) fs.symlinkSync("/usr/bin/"+name,path.join(bin,name))
  fs.writeFileSync(path.join(bin,"xdg-open"),"#!/bin/bash\nexit 0\n",{mode:0o755});fs.writeFileSync(path.join(bin,"omasnap"),"#!/bin/bash\nexit 0\n",{mode:0o755})
+ fs.writeFileSync(path.join(bin,"file"),'#!/bin/bash\n/usr/bin/cat >/dev/null; echo image/png\n',{mode:0o755})
+ fs.writeFileSync(path.join(bin,"magick"),'#!/bin/bash\nexec /usr/bin/cat\n',{mode:0o755})
  const env={...process.env,HOME:temp,NC_STORE:p.store}
  const keys=()=>{ const r=helper.spawnSync(["list"],{env,encoding:"utf8"}); assert.equal(r.status,0,r.stderr); return JSON.parse(r.stdout).map(row=>row.key).sort() }
  const rows=new Map(JSON.parse(helper.spawnSync(["list"],{env,encoding:"utf8"}).stdout).map(row=>[row.key,row]))
@@ -1118,7 +1216,9 @@ test('Omasnap screenshot vectors become a fixed intent and opener falls back in 
  const bin=path.join(f.temp,'bin');fs.mkdirSync(bin)
  for(const name of ['sleep','setsid','jq']) fs.symlinkSync('/usr/bin/'+name,path.join(bin,name))
  for(const name of ['omasnap','tensaku-edit','xdg-open']) fs.writeFileSync(path.join(bin,name),'#!/bin/bash\nprintf "%s" "'+name+'" > "$MARKER"\n',{mode:0o755})
- const marker=path.join(f.temp,'marker'),helper=path.join(__dirname,'../bin/open-notification-image')
+ fs.writeFileSync(path.join(bin,'file'),'#!/bin/bash\n/usr/bin/cat >/dev/null; echo image/png\n',{mode:0o755})
+ fs.writeFileSync(path.join(bin,'magick'),'#!/bin/bash\nexec /usr/bin/cat\n',{mode:0o755})
+ const marker=path.join(f.temp,'marker'),helper=path.join(require('./helper.cjs').picturePlugin(f.temp),'bin/open-notification-image')
  for(const name of ['omasnap','tensaku-edit','xdg-open']) {
   const r=spawnSync('/usr/bin/bash',[helper,'edit-screenshot',`${stamp}-0`,shown],{env:{...process.env,HOME:f.temp,PATH:bin,MARKER:marker,NC_STORE:p.store},encoding:'utf8'})
   assert.equal(r.status,0,r.stderr);assert.equal(fs.readFileSync(marker,'utf8'),name);fs.unlinkSync(path.join(bin,name))

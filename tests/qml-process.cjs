@@ -68,7 +68,7 @@ function focusService() {
   const source = fs.readFileSync(path.resolve(__dirname, "../Service.qml"), "utf8")
   // foamyApproves: the source is a Foamy that runs commands only after its own approval prompt.
   const state = vm.createContext({foamyApproves: true, peerGeneration: 0, focusGeneration: 0, focusProc: {running: false}, focusEntry: null, focusError: "", invokingDefault: false,
-    openingFile: false, Model: loadJs("Model.js"), pluginDir: "/plugin", omarchyPath: "/omarchy", removed: [], completed: 0, console,
+    openingFile: false, pictureIntent: "", pressingAction: false, Model: loadJs("Model.js"), pluginDir: "/plugin", omarchyPath: "/omarchy", removed: [], completed: 0, console,
     remove(key) { state.removed.push(key) }, focusCompleted() { state.completed++ },
     // The removal after the opener: `opened` runs on openedProc, and a
     // confirmed removal is recorded in `removed` too.
@@ -76,7 +76,7 @@ function focusService() {
     FoamyNative: loadJs("kit/FoamyNative.js"), storeUnavailable() { return false }, removedByHelper(key) { state.removed.push(key) },
     storeCommand(args) { return ["helper"].concat(args) }})
   state.root = state
-  for (const name of ["runFocusCommand", "focusNotification", "focusWithoutAction", "focusSendingApp", "finishFocus",
+  for (const name of ["pressAction", "runFocusCommand", "focusNotification", "focusWithoutAction", "focusSendingApp", "finishFocus",
     "removeOpened", "startOpened", "finishOpened"]) {
     const start = source.indexOf(`  function ${name}(`)
     vm.runInContext(source.slice(start, source.indexOf("\n  }", start) + 4), state)

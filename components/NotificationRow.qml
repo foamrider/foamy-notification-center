@@ -29,6 +29,7 @@ Item {
   // Labels of the buttons Foamy Notifications can still press (untrusted text).
   property var actions: []
   property bool actionsEnabled: true
+  property string actionError: ""
   signal clicked
   signal actionRequested(int index)
   signal removeRequested
@@ -40,7 +41,8 @@ Item {
 
   readonly property bool critical: Number(entry.urgency) === 2
   readonly property real verticalPadding: Style.space(compact ? 8 : 12)
-  readonly property real cardHeight: texts.implicitHeight + verticalPadding * 2 + (footer.visible ? footer.implicitHeight : 0)
+  readonly property real cardHeight: texts.implicitHeight + verticalPadding * 2 + (footer.visible ? footer.implicitHeight : 0) + feedbackSpace
+  readonly property real feedbackSpace: feedback.visible ? feedback.implicitHeight + Style.space(16) : 0
   readonly property bool hasPreview: showPreview && String(entry.preview || "") !== "" && previewImage.status !== Image.Error
   implicitHeight: cardHeight + (last ? Style.space(layered ? 24 : 14) : 0)
 
@@ -193,7 +195,7 @@ Item {
       anchors.right: parent.right
       anchors.rightMargin: 1
       anchors.bottom: parent.bottom
-      anchors.bottomMargin: 1
+      anchors.bottomMargin: 1 + root.feedbackSpace
       columns: Math.min(2, root.actions.length)
       columnSpacing: 0
       rowSpacing: 0
@@ -251,6 +253,24 @@ Item {
           }
         }
       }
+    }
+    Text {
+      id: feedback
+      objectName: "notificationActionError"
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
+      anchors.leftMargin: Style.space(13)
+      anchors.rightMargin: Style.space(13)
+      anchors.bottomMargin: Style.space(8)
+      visible: text !== ""
+      text: root.actionError
+      textFormat: Text.PlainText
+      wrapMode: Text.Wrap
+      color: FoamyPalette.onSurface(FoamyPalette.error, frame.fill)
+      font.family: root.fontFamily
+      font.pixelSize: FoamyStyle.font.bodySmall
+      Accessible.role: Accessible.AlertMessage
     }
     Rectangle {
       id: previewMask

@@ -49,6 +49,7 @@ pub struct Picture {
     pub file: String,
     pub edit: bool,
     pub copy: bool,
+    pub full_size_unavailable: bool,
     /// [`row_revision`] of the row answered for ("" without one).
     pub revision: String,
 }
@@ -762,6 +763,7 @@ impl Store {
     /// Clear, second step: delete every archived row up to `stamp` and its
     /// images. Readers already hide them behind the clear line.
     pub fn drop_cleared(&mut self, stamp: i128) -> Step {
+        self.expire_viewer_snapshots();
         if !nonempty(&self.archive) {
             return Ok(());
         }
@@ -819,6 +821,15 @@ impl Store {
         Ok(())
     }
 
+    /// Viewer snapshots are not tied to rows, so clearing or pruning any row
+    /// expires every snapshot past its grace period. A failure leaves them
+    /// for the next pass and does not undo the rows' removal.
+    fn expire_viewer_snapshots(&self) {
+        if let Err(error) = crate::open_cache::expire_viewer_snapshots(Path::new(&self.dir)) {
+            eprintln!("notification-center: could not expire viewer snapshots: {error}");
+        }
+    }
+
     // --------------------------------------------------------- retention
 
     /// Whether a limit can have been crossed: more rows than the ceiling, or
@@ -855,6 +866,7 @@ impl Store {
     /// keys get tombstones; dropped Foamy keys are reported under `watch`.
     pub fn prune(&mut self) -> Step {
         self.trim_tombstones();
+        self.expire_viewer_snapshots();
         if !nonempty(&self.archive) {
             return Ok(());
         }
@@ -1077,13 +1089,15 @@ impl Store {
             return Ok(());
         };
         let armed = text::lines_text(&data).iter().any(|line| {
-            ["\"exec\"", "\"execArgv\""].iter().any(|name| {
-                line.match_indices(name).any(|(at, _)| {
-                    line[at + name.len()..]
-                        .trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}'])
-                        .starts_with(':')
+            ["\"exec\"", "\"execArgv\"", "\"execActions\""]
+                .iter()
+                .any(|name| {
+                    line.match_indices(name).any(|(at, _)| {
+                        line[at + name.len()..]
+                            .trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}'])
+                            .starts_with(':')
+                    })
                 })
-            })
         });
         if armed {
             self.backfill_previews();
@@ -1129,6 +1143,7 @@ impl Store {
                         let mut o = o.clone();
                         o.remove("exec");
                         o.remove("execArgv");
+                        o.remove("execActions");
                         Some(Value::Obj(o))
                     }
                     Value::Null => Some(Value::Null),
@@ -1149,10 +1164,14 @@ impl Store {
                 });
                 file_src = text::preview_source(&exec);
             }
-            let file_src = text::strip_file_url(&file_src).to_string();
+            let file_src = text::sender_path(&file_src);
             let mut file_action = raw(&or_empty("fileAction"));
-            if file_action != "edit-screenshot" {
-                file_action = text::screenshot_action(&raw(&or_empty("execArgv")), &file_src);
+            if !matches!(
+                file_action.as_str(),
+                "edit-screenshot" | "screenshot-buttons" | "view-image"
+            ) {
+                let actions = Value::Str(raw(&or_empty("execActions")));
+                file_action = text::image_action(&raw(&or_empty("execArgv")), &actions, &file_src);
             }
             if file_src.is_empty() {
                 file_action.clear();
@@ -1160,9 +1179,10 @@ impl Store {
             let mut preview = raw(&or_empty("preview"));
             // Only a preview made here gets a digest: of the bytes it was made from.
             let mut digest = String::new();
+            let mut preview_digest = String::new();
             if preview.is_empty() && !file_src.is_empty() && self.previews && text::valid_key(&key)
             {
-                (preview, digest) = images.accept(&file_src, &key, "preview");
+                (preview, digest, preview_digest) = images.accept(&file_src, &key, "preview");
                 if !preview.is_empty() {
                     filled += 1;
                 }
@@ -1178,6 +1198,7 @@ impl Store {
                 object.insert("preview", Value::Str(preview.clone()));
                 if !digest.is_empty() {
                     object.insert("fileDigest", Value::Str(digest.clone()));
+                    object.insert("previewDigest", Value::Str(preview_digest.clone()));
                 }
                 out.push(json::jq(&Value::Obj(object)));
             }
@@ -1281,28 +1302,43 @@ impl Store {
         count.to_string()
     }
 
-    /// `picture KEY REVISION`: the one file a click on the notification may
-    /// open, and whether it may go to an editor, for the row version the
-    /// panel showed only: a row changed since opens nothing, and the answer's
-    /// other revision says so. Nothing unless the row's accepted
-    /// copy (`images/KEY-preview.png`, the helper's own regular file) is
-    /// there. Then the sender's original only while its bytes are still the
-    /// ones that copy was made from (the row's `fileDigest`), read without
-    /// following a final symbolic link and within the ingest size bound,
-    /// named by the canonical path of the file hashed here (no name that a
-    /// viewer could resolve to another file: a link to `/proc/self/cwd` or
-    /// `/dev/fd/N`); editing only then. Else the copy, for viewing, named by its canonical
-    /// path (the store path from the environment may hold `//` or a link).
-    /// The revision of a row found comes with every answer, also with no
-    /// file. Read without the store lock (rows are replaced by atomic rename
-    /// or appended whole), one bounded row at a time.
-    pub fn picture(&self, key: &str, wanted: &str) -> Step<Picture> {
-        if !text::valid_key(key) {
-            return Ok(Picture::default());
-        }
-        let Some(found) = self.archived_row(key)? else {
-            return Ok(Picture::default());
-        };
+    /// Take a snapshot under the ingest lock so updating a key cannot swap
+    /// its retained preview between checking the revision and copying its bytes.
+    pub fn picture(
+        &mut self,
+        key: &str,
+        wanted: &str,
+        request_edit: bool,
+    ) -> Result<Picture, String> {
+        // Reserve time for identification and decoding inside the 20-second click deadline.
+        self.request_wait = self.request_wait.min(Duration::from_secs(2));
+        self.request("cannot read notification archive", |store| {
+            let Some(found) = store.archived_row(key)? else {
+                return Ok(Ok(Picture::default()));
+            };
+            Ok(store.prepare_picture(found, key, wanted, request_edit))
+        })?
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::StorageFull {
+                "image cache is full".to_owned()
+            } else if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::open_cache::ViewerLeaseUnavailable>())
+            {
+                error.to_string()
+            } else {
+                "cannot prepare notification image".to_owned()
+            }
+        })
+    }
+
+    fn prepare_picture(
+        &self,
+        found: Value,
+        key: &str,
+        wanted: &str,
+        request_edit: bool,
+    ) -> io::Result<Picture> {
         let revision = row_revision(&found);
         if revision != wanted {
             return Ok(Picture {
@@ -1315,16 +1351,26 @@ impl Store {
             _ => String::new(),
         };
         let copy = format!("{}/{key}-preview.png", self.images);
-        let own = fs::symlink_metadata(&copy).is_ok_and(|m| {
-            m.file_type().is_file()
-                && std::os::unix::fs::MetadataExt::uid(&m) == rustix::process::geteuid().as_raw()
-        }) && fs::File::open(&copy).is_ok();
-        let canonical = fs::canonicalize(&self.images)
-            .ok()
-            .and_then(|dir| dir.to_str().map(|dir| format!("{dir}/{key}-preview.png")));
-        let Some(canonical) =
-            canonical.filter(|_| own && string("preview") == format!("file://{copy}"))
-        else {
+        let store = fs::canonicalize(&self.dir)?;
+        let preview = if string("preview") == format!("file://{copy}")
+            && found
+                .field("imageFormat")
+                .map_err(|_| io::ErrorKind::InvalidData)?
+                == Value::int(1)
+            && fs::symlink_metadata(&copy).is_ok_and(|m| {
+                m.file_type().is_file()
+                    && std::os::unix::fs::MetadataExt::uid(&m)
+                        == rustix::process::geteuid().as_raw()
+            }) {
+            foamy_helper::fs::read_file_limited(Path::new(&copy), crate::images::MAX_IMAGE_BYTES)
+                .ok()
+        } else {
+            None
+        };
+        let preview_digest = string("previewDigest");
+        let Some(preview) = preview.filter(|p| {
+            !p.is_empty() && (preview_digest.is_empty() || text::sha256_hex(p) == preview_digest)
+        }) else {
             return Ok(Picture {
                 revision,
                 ..Picture::default()
@@ -1338,23 +1384,61 @@ impl Store {
             .then(|| fs::canonicalize(&file).ok())
             .flatten()
             .and_then(|real| real.into_os_string().into_string().ok());
-        if digest.len() == 64
-            && self.plain_original(&file)
-            && let Some(real) = real.filter(|real| self.plain_original(real))
-            && crate::images::original_digest(&real).is_some_and(|found| found == digest)
+        let verified = real
+            .filter(|real| {
+                digest.len() == 64 && self.plain_original(&file) && self.plain_original(real)
+            })
+            .and_then(|real| {
+                crate::images::verified_original(&real, &digest)
+                    .map(|(bytes, metadata)| (real, bytes, metadata))
+            });
+        let matched_original = verified.is_some();
+        if let Some((real, bytes, metadata)) = verified
+            && let Some(png) = self.images().normalize_click(bytes, false)
         {
-            let edit = string("fileAction") == "edit-screenshot";
+            let edit = request_edit
+                && matches!(
+                    string("fileAction").as_str(),
+                    "edit-screenshot" | "screenshot-buttons"
+                );
+            let output = if edit {
+                crate::images::editor_file(&store, &png, Path::new(&real), &digest, &metadata)
+            } else {
+                crate::images::viewer_file(&store, &png)
+            }?;
             return Ok(Picture {
-                file: real,
+                file: output
+                    .to_str()
+                    .ok_or(io::ErrorKind::InvalidData)?
+                    .to_owned(),
                 edit,
                 copy: false,
                 revision,
+                ..Picture::default()
             });
         }
+        // Older archives have no digest of the normalized PNG. Decode those
+        // copies again before giving a viewer their private snapshot.
+        let png = if preview_digest.is_empty() {
+            self.images().normalize_click(preview, true)
+        } else {
+            Some(preview)
+        };
+        let Some(png) = png else {
+            return Ok(Picture {
+                revision,
+                ..Picture::default()
+            });
+        };
+        let output = crate::images::viewer_file(&store, &png)?;
         Ok(Picture {
-            file: canonical,
+            file: output
+                .to_str()
+                .ok_or(io::ErrorKind::InvalidData)?
+                .to_owned(),
             edit: false,
             copy: true,
+            full_size_unavailable: matched_original,
             revision,
         })
     }

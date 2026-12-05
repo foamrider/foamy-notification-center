@@ -2,11 +2,12 @@
 # open-notification-image INTENT KEY REVISION
 #
 # Opens the one file the helper's `picture KEY REVISION` names for the row
-# version the panel showed: the sender's original (by its canonical path)
+# version the panel showed: a private full-resolution PNG
 # while it is unchanged since its preview was accepted (editable), else the
 # accepted copy (view only). It never takes a path from its caller. Prints
 # what it opened: "original REVISION" (which `opened` removes only while
-# unchanged) or "copy" (the center keeps a row whose copy is open). Exit 2:
+# unchanged) or "copy" for a preview. "edit-preview" asks the panel to keep the row
+# and show why Edit opened the viewer. Exit 2:
 # refused; 4: nothing to open (both print "revision REVISION" when the
 # helper answered for that row version, for the app focus that follows); 5:
 # the row changed since the panel showed it (nothing opens); 1: the helper,
@@ -22,25 +23,39 @@ intent=${1:-} key=${2:-} wanted=${3:-}
   [[ $key =~ ^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$ && $wanted =~ ^[0-9a-f]{64}$ ]]
 ) || exit 2
 helper=${BASH_SOURCE[0]%/*}/$HOSTTYPE/foamy-notification-center-helper
+# Only allocate an edit session when an editor can consume it.
+request=view-image
+if [[ $intent == edit-screenshot ]] && { command -v omasnap >/dev/null || command -v tensaku-edit >/dev/null; }; then
+  request="edit-screenshot"
+  [[ -x ${BASH_SOURCE[0]%/*}/edit-notification-image ]] || exit 127
+fi
 # jq reads the reply as bytes (a shell variable would drop NUL bytes):
 # exactly one object of the documented shape. Its path has no NUL or other
 # control character, nor U+FFFD (what jq reads bytes that are not UTF-8 as),
 # so the path printed last comes through the substitution exactly. The pairs:
 # no row (both ""), a row with nothing to open ("" and its revision), or a
 # file of a row (both set).
-answer=$("$helper" picture "$key" "$wanted" 2>/dev/null | jq -sj '
-  if length == 1 and (.[0] | type) == "object" then .[0] else error("reply") end
+answer=$("$helper" picture "$key" "$wanted" "$request" 2>/dev/null | jq -sj '
+  if . == [{"ok":false,"error":"image cache is full"}] then "" | halt_error(6)
+  elif . == [{"ok":false,"error":"image cache leases unavailable"}] then "" | halt_error(7)
+  elif length == 1 and (.[0] | type) == "object" then .[0] else error("reply") end
   | if .ok == true and (.file | type) == "string" and (.copy | type) == "boolean"
       and (.edit | type) == "boolean" and (.revision | type) == "string"
+      and ((has("fullSizeUnavailable") | not) or (.fullSizeUnavailable == true and .copy and (.edit | not)))
     then . else error("reply") end
   | if (.file | explode | any(. < 32 or (. >= 127 and . <= 159) or . == 65533))
     then error("reply")
     elif (.revision | test("\\A[0-9a-f]{64}\\z")) or (.file == "" and .revision == "")
-    then "\(.edit) \(.copy) \(.revision) \(.file)"
+    then "\(.edit) \(.copy) \(.fullSizeUnavailable // false) \(.revision) \(.file)"
     else error("reply") end
-') || exit 1
+') || {
+  result=$?
+  [[ $result != 6 && $result != 7 ]] || exit "$result"
+  exit 1
+}
 edit=${answer%% *} answer=${answer#* }
 copy=${answer%% *} answer=${answer#* }
+unavailable=${answer%% *} answer=${answer#* }
 revision=${answer%% *} file=${answer#* }
 # Another revision: the row changed since the panel showed it.
 if [[ -n $revision && $revision != "$wanted" ]]; then
@@ -53,31 +68,27 @@ nothing() {
   exit "$1"
 }
 [[ -n $file ]] || nothing 4
-# Only an absolute picture name without an empty, `.` or `..` component
-# (viewers collapse `link/..` by name, and Qt reads `//host/…` as a host and
-# `///…` as no file), and for an original not under /proc or /dev, whose
-# names lead to another file in each process (`/proc/self/cwd/…`); the copy
-# is the helper's own file in its store.
-(
-  LC_ALL=C
-  [[ $file == /* && ${file,,} =~ \.(jpe?g|png|webp|gif)$ ]] || exit 1
-  [[ $file != *//* && /$file/ != */./* && /$file/ != */../* ]] || exit 1
-  [[ $copy == true || ($file != /proc/* && $file != /dev/*) ]]
-) || nothing 2
-# Never a link, only a regular file.
+# The native helper returns only PNG snapshots under its private store.
+# Constrain the reply to that store as well (including a mismatched older helper).
+store=${NC_STORE:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-notification-center}
+store=$(cd -P -- "$store" && pwd -P) || exit 1
+if [[ $edit == true && $copy == false && $request == edit-screenshot ]]; then
+  [[ ${file%/*/*} == "$store/opened-images" && ${file##*/} == input.png ]] || nothing 2
+  session=${file%/*}
+  (
+    LC_ALL=C
+    [[ ${session##*/} =~ ^[0-9]+-[0-9]+$ ]]
+  ) || nothing 2
+  program=${BASH_SOURCE[0]%/*}/edit-notification-image
+else
+  (
+    LC_ALL=C
+    [[ ${file%/*} == "$store/viewed-images" && ${file##*/} =~ ^[0-9a-f]{64}(-([2-9]|1[0-6]))?\.png$ ]]
+  ) || nothing 2
+  program=xdg-open
+fi
 [[ -e $file || -L $file ]] || nothing 4
 [[ -f $file && ! -L $file && -r $file ]] || nothing 2
-
-program=xdg-open
-if [[ $intent == edit-screenshot && $edit == true && $copy != true ]]; then
-  # Prefer Omarchy's editor (omasnap); with the older tensaku-edit, or with
-  # neither, the image still opens.
-  if command -v omasnap >/dev/null; then
-    program=omasnap
-  elif command -v tensaku-edit >/dev/null; then
-    program=tensaku-edit
-  fi
-fi
 command -v "$program" >/dev/null || exit 127
 
 # Detect immediate launch failures, then release the editor in its own session
@@ -87,7 +98,11 @@ setsid "$program" "$file" </dev/null >/dev/null 2>&1 &
 image_pid=$!
 sleep 0.1
 opened="original $revision"
-[[ $copy != true ]] || opened=copy
+if [[ $copy == true ]]; then
+  opened=copy
+  [[ $intent != edit-screenshot ]] || opened="edit-preview"
+  [[ $unavailable != true ]] || opened="full-size-preview"
+fi
 if kill -0 "$image_pid" 2>/dev/null; then
   disown "$image_pid"
   echo "$opened"

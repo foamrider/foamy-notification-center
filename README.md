@@ -18,16 +18,19 @@ BMP/ICO and self-contained SVG app icons and attached images are also supported.
 SVG uses librsvg through ImageMagick in an empty working directory; external
 resources are unavailable. Transparency and aspect ratio are preserved; themed
 app icons still resolve normally.
-Conversion uses a plugin-local policy: no delegates or disk pixel cache, an
-8,192-pixel width/height limit, a 128 MiB pixel cache, a 512 MiB process memory
-limit, and a five-second deadline, after which the converter and its children are killed.
+Conversion disables delegates and disk pixel caches. Each image is limited to
+8,192 pixels per side, 512 MiB of process address space and five seconds.
+The pixel cache is normally limited to 128 MiB. Large screenshot previews and
+full-size clicks allow up to 320 MiB for 8-bit, non-interlaced RGB or RGBA PNGs
+from 4,194,304 through 11,059,200 pixels (including 3840 × 2160 and 5120 × 2160).
+The decoder strips sender metadata and writes a new, single-frame PNG.
 Unsupported, oversized, or failed images are omitted; notification text remains
 archived and app icons fall back to the app glyph. Missing conversion tools also
 omit file-backed images rather than exposing originals to the shell. Existing
 archived images are normalized before the first read, even when their sender
-files have disappeared. Opening a picture uses the sender's original file only
-while it is unchanged since it was accepted, else this normalized copy (see
-`clickAction` below).
+files have disappeared. Opening a picture uses a private full-resolution PNG when the
+sender file still matches the accepted bytes. Otherwise the viewer shows a
+snapshot of the saved preview.
 
 ```sh
 omarchy plugin add https://github.com/foamrider/foamy-notification-center.git --enable
@@ -179,63 +182,79 @@ nothing arrives; expired entries never show. **Clear all deletes** the archived
 entries and their images (and asks Foamy Notifications to drop its own copies). Silenced notifications
 remain in history; stock Omarchy exceptions still apply.
 
-The default `clickAction: "Auto"` first tries the current popup action through
-Foamy Notifications. If that action is unavailable, it opens the notification's
-picture, or focuses the sending app when there is none. Only a picture the
-center accepted and normalized counts: one that was rejected or not converted
-(pictures off, `showPreview: false`) focuses the app instead. When it accepts a
-picture, the archive records the SHA-256 of the original bytes it converted
-(`fileDigest`). Every row the panel gets carries its `revision` (the SHA-256
-of the row as archived, about 78 bytes more per row). On a click, the helper
-(`picture KEY REVISION`) decides what opens, for the row version the panel
-showed only: a row that changed since opens nothing, removes nothing, and the
-panel reloads to show the present row.
-Without the normalized copy (`images/KEY-preview.png` in the archive, at most
-720 × 720 pixels) nothing opens and the app is focused. With it: the sender's
-original, at full size, while its SHA-256 still matches, it is a regular file
-with one link (no hard link to it elsewhere) within the 5 MiB bound whose last
-path component is not a symbolic link, and both the sender's name and the
-file's canonical path have no control character, no empty (`//`), `.` or
-`..` component, do not lead into the archive and not into `/proc` or `/dev`
-(whose names, such as `/proc/self/cwd/…`, lead to another file in each
-process). The original opens by that canonical path, the path of the file the
-helper hashed, so a name through a link (to `/proc/self/cwd` or `/dev/fd/N`,
-say) cannot lead the viewer or editor to another file. Otherwise the copy,
-named by its canonical path, which stays in history when opened; the `/proc`
-and `/dev` rule is not applied to it, since it is the helper's own file in
-its store. A second mount of the store (a bind mount) would give a cached copy
-another path with one link, which the helper would then take for an
-original; a notification sender cannot make one, since that needs root or a
-mount namespace the helper does not share.
-`bin/open-notification-image` takes only the intent, the key and the shown
-revision, never a path, and prints whether it opened the original or the
-copy. Every answer names the row version (`revision`) it is for. When a
-click opens the original picture or focuses the sending app, the helper
-removes the clicked version under the store lock (`opened KEY REVISION`).
-A replacement under the same key stays in history. A row with an unknown
-version also stays. The removal is tombstoned like a dismissal, so a later sync does not
-bring the key back, and the panel and Foamy's copy follow without a second
-archive write. An image copy that cannot be deleted after the removal is
-reported on its own; the row is gone either way.
-The helper finds the row by reading the archive one line at a time (a line
-over 1 MiB is skipped), without an index. A large archive slows the click: in
-one measurement, 1,000 rows of 786 KB (786 MB) took 2.4 s for the last row and
-3.4 s for a missing key, against the opener's 5 s limit, so an archive at the
-10,000-item maximum with rows that large would exceed it and the click ends
-with the image error. A sender can slow a click this way, but cannot hide
-another notification's row.
-Rows archived before this check have no digest and open the copy. The check
-and the opening are not one step: a process that can write to the original's
-directory, or to any directory above it, or that can replace one of those
-directories with a symbolic link, can swap the file after the helper's check
-and before the viewer or editor opens it. Only a final symbolic link is
-refused. The standard two-argument `omasnap` or legacy `tensaku-edit` screenshot action becomes a fixed
-`edit-screenshot` intent, so screenshots remain editable after expiry or
-reload, but only while the original is unchanged; a changed, missing or
-unverifiable original shows the copy in the image viewer instead, never in an
-editor. Editing prefers Omasnap, falls back to Tensaku, and finally to
-`xdg-open` when neither editor is installed. Other images open with `xdg-open`. Unavailable apps or immediate launch failures leave
-the entry available for retry.
+With `clickAction: "Auto"`, a saved Omasnap notification opens the picture.
+Its **Open** and **Edit** buttons continue to work after the popup expires.
+The older single Edit action still opens the editor. For other notifications
+the center tries the live popup action, then the archived picture or the
+sending app. The **Focus the app** and **Nothing** settings still govern
+clicks on the card.
+
+For a picture click, the center sends only an intent, key and row revision to
+its helper. The helper takes the store lock and checks for the accepted
+preview for that revision. A changed row makes the panel reload. A matching
+row can open a full-resolution PNG when its original is a regular, single-link
+file outside the store with a safe path and its bytes still match the SHA-256
+recorded at ingest. The helper reads at most 5 MiB plus one overflow byte,
+then gives the verified bytes to the bounded raster decoder. Only the first
+frame is exported. The full-size PNG is limited to 32 MiB. The viewer or
+editor receives a private normalized file in the store. Neither the original
+path nor Omasnap's sender-supplied recent document ID goes to that program.
+
+If the original changes or disappears, **Edit** opens a snapshot of the saved
+preview in the viewer. The panel stays open and shows the error in red on
+the screenshot card, below its action buttons. The preview
+can be smaller than the original (up to 720 × 720). If no usable preview is
+available, explicit **Open** or **Edit** reports an error and keeps the row.
+If the hash matches but the full-size decoder cannot finish, Center explains
+why it opened the saved preview. New archive rows record
+the hash of the accepted preview as well as the source. Older rows without a
+source hash can still open their saved preview. New and older viewer snapshots
+remain independent of the archive when the same notification is updated.
+
+The viewer cache retains up to 16 PNGs. A new image can evict the oldest
+snapshot after a one-minute grace period. Reopening a snapshot renews that
+period. **Clear All** and the retention limits also remove every snapshot
+older than a minute whose bytes still match the filename. If a viewer saves
+over its copy, Open uses another read-only snapshot. The edited file keeps
+its path and does not count toward the cache limit, even if the viewer saved
+it read-only. Center remembers byte comparisons in its private `viewer-checks`
+file. Each pass reads at most 512 MiB of snapshot content. A later pass can
+continue after reaching that limit. If file leases are unavailable, Center keeps the row and reports
+the problem when it cannot verify an existing snapshot for reuse or removal.
+Modified files and unrecognized entries are kept. Editing uses a
+separate private input per
+session, with at most 16 sessions. A session stays active while its
+launcher, editor or any process they started is running. When all 16 are
+taken, **Edit** moves the oldest session that is no longer active and is
+older than a minute to `recovered-edits/<session>/session/`, unchanged. The
+launcher prefers Omasnap, then Tensaku. With neither editor
+installed, the picture opens in the viewer. Successfully opening a full-size
+picture or focusing the app dismisses only the clicked revision. Viewing a
+cached preview leaves its notification in history.
+
+You can switch between Omasnap's overlay and window with **W** and keep
+editing. When you press **Save**, Center checks the original's SHA-256
+and filesystem identity again. A matching capture receipt lets Center
+update that file automatically. For an older screenshot, a dialog shows
+the full destination. Choose **Replace file** to update it or **Keep edited
+copy** to save separately. Closing the dialog, or running without Zenity,
+also keeps the edit separately. Copying to the clipboard or cancelling
+the editor leaves the original alone.
+
+Each successful replacement keeps the previous full-size PNG next to the
+original as `Screenshot-before-edit-<session>.png`. The completion notice
+also gives the path to an independent copy of the confirmed edit. Replacing
+the public file later cannot remove that private copy.
+
+Omasnap's **Copy Path** and **Reveal** use its export in
+`recovered-edits/<session>/output/` under Center's private state directory.
+The export stays there after Save, including when another app changes the
+original and Center saves separately. Center keeps these edited files until
+you remove them. If the helper stops while updating the original, check
+`opened-images/<session>/save.json` for the destination and backup names.
+After a later **Edit** recovers that session, the file is in
+`recovered-edits/<session>/session/save.json`. The editor export is still in
+`recovered-edits/<session>/output/`.
 
 With Foamy Notifications, a notification it received in this shell keeps the
 popup's click and buttons here for 24 hours: the sender's own actions while the
@@ -345,6 +364,76 @@ Text-only replacements reuse retained images and previews. Each plugin still own
 its own image lifetime and cleanup: the center's longer retention does not depend
 on the popup cache. Changed source files invalidate thumbnail reuse; conversion
 limits and text-only fallback remain in place.
+
+### Screenshot capture receipts
+
+To let Center save an edited screenshot to its original location, bind the
+ordinary screenshot shortcuts to the plugin's `bin/capture-screenshot`.
+This entry starts Omasnap 1.25 with Omarchy's normal `--notify` option. It
+uses `OMASNAP_SCREENSHOT_DIR` or, when unset, `OMARCHY_SCREENSHOT_DIR`.
+An absolute output directory owned by the user and writable only by the user
+enables recording. It must be on ext2/3/4, Btrfs, XFS, tmpfs or F2FS, which
+provide the hard links, no-replace renames and unnamed temporary files that
+publication uses. Otherwise, or when neither variable supplies a suitable
+directory, the entry uses the stock capture command. It also uses stock capture
+when the inherited ACL would prevent Omasnap from using its private staging
+directory or give another user access to it. On F2FS, Center can record a
+capture and keeps subsequent edits in a separate file.
+
+Omasnap chooses the filename and writes to a fresh hidden directory inside
+the configured output directory. On Save, its private notification hook
+publishes the file under that filename, adding `-2`, `-3` and so on for
+collisions. It then records the file and forwards the localized notification
+with its original Open and Edit actions. Copy and Cancel require no export
+file. A custom Save As outside the private directory keeps the selected
+destination and uses confirmation for subsequent write-back. Omasnap's
+Save As chooser derives its initial suggestion from its capture directory.
+Existing files and captures from other launchers also use confirmation.
+
+A notification in any other layout that names the hidden directory is not
+forwarded. When one of its arguments is exactly an export in that directory,
+the hook publishes it and shows "Screenshot saved" with the public path and
+no actions. Otherwise it shows "Screenshot publication interrupted" with the
+hidden directory, which keeps the export. Both notices follow the Omarchy
+language setting, in English or Norwegian. An Omasnap that saves without
+any notification leaves the export in the hidden directory.
+
+Omasnap runs with the helper's umask 077, so the hidden directory it creates
+is private. When creating a missing output directory, Center respects the
+parent's default ACL or, if there is none, the shortcut's starting umask.
+The stock command, the notification sender and the programs its Open and Edit
+actions start also get that umask. Omasnap 1.25
+saves its PNG files with mode 0600 under any umask; publication keeps that
+mode.
+
+The hook accepts a per-capture HMAC-SHA-256 tag tied to the configured
+directory's device, inode and fresh export name. The real sender receives
+the ordinary PATH, screenshot directory and action arguments. The Center
+store holds a 32-byte private key and the latest 1,000 receipts (at most
+224,000 bytes), updated atomically under a two-second lock. Receipts bind
+the canonical path, device, inode, change time and source SHA-256. Receipt
+checks use the open file that supplied the digest. A successful edit can
+renew only the receipt for its original version. The local user's account,
+installed software and private state directory form the trust boundary.
+
+Publication first keeps a recovery link in the private capture directory
+and flushes it to disk. It then links the opened export at a free name with `linkat` through
+`/proc/self/fd`, so it publishes the file whose bytes it read, never a file
+that replaced the private name, and never replaces an existing file. If
+another save replaced the private name before the link, the opened bytes are
+published as a new file with the same mode, and the newer export keeps its
+name. The private name is then moved to a fresh private name and removed
+only if it still names the published file. A newer export found there
+returns to its name, or, if that is taken again, is published as well and
+its path written to standard error. The hook tries at most 1,000 names with
+a ten-second deadline. If publication is interrupted, the notification
+shows the export, private recovery file, or public path that still matches the capture's device
+and inode. Before the first link attempt, it shows the original export if
+present. If it cannot locate the file, it
+shows the directory to inspect. An interrupted notification offers no file
+actions. When a new export takes the private name, the interruption notice
+lists both surviving files. Captures above Center's 5 MiB original-image
+limit still publish without a receipt.
 
 ## Verifying the helper binaries
 

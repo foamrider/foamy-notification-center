@@ -1,0 +1,132 @@
+#!/bin/bash
+# Omasnap 1.25 calls this through its capture-local PATH. Only change the
+# saved-image arguments. Keep the localized text, recent ID and action order.
+# Another layout that names the hidden export directory never reaches the
+# sender: its one export is published and announced without actions.
+set -uo pipefail
+args=("$@")
+bin=${BASH_SOURCE[0]%/*/*}
+helper=$bin/$HOSTTYPE/foamy-notification-center-helper
+stage=${OMASNAP_SCREENSHOT_DIR:-}
+
+# The same language setting as edit-notification-image.
+lang=en
+language_file=${OMARCHY_LANGUAGE_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/language}
+if [[ -r $language_file ]]; then
+  IFS= read -r -n 32 lang <"$language_file" || :
+fi
+case $lang in
+  no* | nb* | nn*)
+    saved_text='Skjermbilde lagret'
+    interrupted_text='Lagring av skjermbildet ble avbrutt'
+    ;;
+  *)
+    saved_text='Screenshot saved'
+    interrupted_text='Screenshot publication interrupted'
+    ;;
+esac
+
+escape() {
+  local text=${1//&/\&amp;}
+  text=${text//</\&lt;}
+  printf '%s' "${text//>/\&gt;}"
+}
+
+# publish FILE: sets `saved` to the public path the helper confirmed for
+# FILE, or leaves it empty and sets `recovered` to wherever the capture is
+# now (empty when it cannot be found).
+publish() {
+  local file=$1 hint ok=false public='' identity index candidate found
+  saved=
+  recovered=
+  # Keep only the last attempted name. A timeout can land on either
+  # side of the link, including before the helper returns success.
+  if hint=$(FOAMY_CAPTURE_PROGRESS=1 /usr/bin/timeout --kill-after=1s 10s "$helper" capture-publish "$file" | /usr/bin/tail -n 1); then
+    ok=true
+  fi
+  if [[ $hint =~ ^([0-9]+:[0-9]+)\ ([1-9][0-9]{0,3})$ && ${BASH_REMATCH[2]} -le 1000 ]]; then
+    identity=${BASH_REMATCH[1]}
+    index=${BASH_REMATCH[2]}
+    public=${stage%/*}/${file##*/}
+    if ((index > 1)); then public=${public%.png}-$index.png; fi
+    for candidate in "$public" "$file" "$stage/.foamy-saved-${identity/:/-}.png"; do
+      # GNU stat examines the directory entry itself, including symlinks.
+      found=$(LC_ALL=C /usr/bin/stat --printf='%d:%i %F' -- "$candidate" 2>/dev/null) || continue
+      if [[ $found == "$identity regular file" || $found == "$identity regular empty file" ]]; then
+        recovered=$candidate
+        break
+      fi
+    done
+    # The next export can already occupy the staging name. On interruption
+    # show its location too when the first capture was independently recovered.
+    if [[ $ok == false && -n $recovered && $recovered != "$file" && -f $file && ! -L $file && ! $file -ef $recovered ]]; then
+      recovered+=$'\n'"$file"
+    fi
+  elif [[ -f $file && ! -L $file ]]; then
+    recovered=$file
+  fi
+  if [[ $ok == true && -n $recovered && $recovered == "$public" ]]; then saved=$public; fi
+}
+
+if [[ -n ${FOAMY_CAPTURE_TAG:-} && -n $stage ]]; then
+  known=false
+  if [[ ${1-} == -g && ${3-} == --app-name && ${4-} == omasnap && ${5-} == -t && ${6-} == 7000 ]]; then
+    for i in 7 8; do
+      (($# == i + 10 || $# == i + 12)) || continue
+      [[ ${args[i + 2]} == --action && ${args[i + 4]} == xdg-open && ${args[i + 5]} == --action ]] || continue
+      [[ ${args[i + 7]} == /usr/bin/omasnap || ${args[i + 7]} == omasnap ]] || continue
+      (($# == i + 10)) || [[ ${args[i + 8]} == --recent ]] || continue
+      if [[ ${args[i]} == --image && ${args[-2]} == --with && ${args[i + 1]} == "${args[-1]}" ]]; then
+        file=${args[-1]}
+        if [[ ${file%/*} == "$stage" ]]; then
+          known=true
+          publish "$file"
+          if [[ -n $saved ]]; then
+            args[i + 1]=$saved
+            args[-1]=$saved
+          else
+            # An interrupted move has no confirmed Save or safe action target.
+            args=("${args[@]:0:6}" "$interrupted_text" "$(escape "${recovered:-${stage%/*}}")")
+          fi
+        fi
+        break
+      fi
+    done
+  fi
+  if [[ $known == false ]]; then
+    # The random directory name is in every spelling of an export path,
+    # including a file URL. Only a direct export can be published.
+    exports=()
+    refers=false
+    for arg in "${args[@]}"; do
+      [[ $arg == *"${stage##*/}"* ]] || continue
+      refers=true
+      [[ $arg == "$stage"/*.png && ${arg#"$stage"/} != */* ]] || continue
+      for seen in "${exports[@]}"; do [[ $seen == "$arg" ]] && continue 2; done
+      exports+=("$arg")
+    done
+    if [[ $refers == true ]]; then
+      saved=
+      recovered=$stage
+      if ((${#exports[@]} == 1)); then publish "${exports[0]}"; fi
+      header=(-g "" --app-name omasnap -t 7000)
+      if [[ -n $saved ]]; then
+        args=("${header[@]}" "$saved_text" "$(escape "$saved")")
+      else
+        args=("${header[@]}" "$interrupted_text" "$(escape "${recovered:-${stage%/*}}")")
+      fi
+    fi
+  fi
+fi
+# The actual sender may wait for an action and launch another editor. Its
+# children must use their normal PATH, umask and screenshot destination.
+sender=/usr/share/omarchy/bin/omarchy-notification-send
+if [[ -v FOAMY_CAPTURE_PATH ]]; then
+  export PATH=$FOAMY_CAPTURE_PATH
+  sender=$(type -P omarchy-notification-send) || exit 127
+fi
+if [[ -v FOAMY_CAPTURE_OUTPUT ]]; then export OMASNAP_SCREENSHOT_DIR=$FOAMY_CAPTURE_OUTPUT; fi
+# An unexpected value keeps the capture's private umask.
+if [[ ${FOAMY_CAPTURE_UMASK-} =~ ^0[0-7]{3}$ ]]; then umask "$FOAMY_CAPTURE_UMASK"; fi
+unset FOAMY_CAPTURE_TAG FOAMY_CAPTURE_PATH FOAMY_CAPTURE_OUTPUT FOAMY_CAPTURE_UMASK
+exec "$sender" "${args[@]}"

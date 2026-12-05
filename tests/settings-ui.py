@@ -233,8 +233,8 @@ ShellRoot {
       }
       function cleanup() { panel.close(); tryCompare(panel, "opened", false, roundTrip) }
       // The panel's error line shows `english`, then `norwegian` under Norwegian.
-      function speaks(english, norwegian) {
-        var line = findChild(panel.view, "notificationError")
+      function speaks(english, norwegian, lineName = "notificationError") {
+        var line = findChild(panel.view, lineName)
         tryCompare(line, "text", english, roundTrip)
         language.setText("no\n"); tryCompare(Kit.FoamyI18n, "language", "no", 10000)
         tryVerify(function() { return line.text === norwegian }, roundTrip, "the error line reads " + line.text + " in Norwegian")
@@ -544,8 +544,8 @@ ShellRoot {
         // The editor fails: the entry and the panel stay, and the panel says why.
         panel.activate(row)
         tryVerify(function() { return store.focusError.indexOf("Could not open the image") === 0 }, roundTrip)
-        tryVerify(function() { var line = findChild(panel.view, "notificationError"); return line !== null && line.visible && line.text.indexOf("Could not open the image") === 0 }, roundTrip, "the panel shows the error")
-        speaks("Could not open the image. Check that the file and its app are available, then try again.", "Kunne ikke åpne bildet. Sjekk at filen og appen den åpnes i er tilgjengelige, og prøv igjen.")
+        tryVerify(function() { var line = findChild(panel.view, "notificationActionError"); return line !== null && line.visible && line.text.indexOf("Could not open the image") === 0 }, roundTrip, "the panel shows the error")
+        speaks("Could not open the image. Check that the file and its app are available, then try again.", "Kunne ikke åpne bildet. Sjekk at filen og appen den åpnes i er tilgjengelige, og prøv igjen.", "notificationActionError")
         compare(store.entries.length, 1)
         compare(panel.opened, true)
         capture(control("notificationSearch").parent.parent.parent, "screenshot-open-error")
@@ -664,7 +664,7 @@ FAKEBIN = {
     # Reaches only this run's shell (the harness root is next to FOAMY_OUT).
     "omarchy-shell": '#!/bin/sh\n[ "$1" = -q ] && shift\nexec qs ipc -n -p "${FOAMY_OUT%/out}/shell" call "$@"\n',
     # The editor 4.5 names and the opener prefers.
-    "omasnap": '#!/bin/bash\ngrep -q ready "$HOME/editor-ready" || exit 3\nprintf "%s" "$1" > "$HOME/editor-opened"\nsleep 1\n',
+    "omasnap": '#!/bin/bash\ngrep -q ready "$HOME/editor-ready" || exit 3\nprintf "%s" "${!#}" > "$HOME/editor-opened"\nsleep 1\n',
 }
 
 
@@ -719,16 +719,16 @@ for host in harness.available_hosts(what="settings-ui"):
         line for line in run.log.splitlines() if "WARN" in line and "/plugin/" in line and "/plugin/kit/" not in line
     ]
     passed = f"SETTINGS_UI {CASES + 1} passed 0 failed" in run.log
-    # The editor got the screenshot itself: it is unchanged since its preview
-    # was accepted (the helper's `picture` checked its digest).
+    # The editor gets a private session input, which may already be cleaned
+    # up when the editor exits.
     opened = run.base / "home/editor-opened"
     opened = opened.read_text() if opened.exists() else ""
-    # By its canonical path: the helper names the file it hashed.
-    original = opened == os.path.realpath(run.base / "home/screenshot with spaces.png")
+    sessions = run.base / "home/.local/state/omarchy-notification-center/opened-images"
+    private_input = Path(opened).parent.parent == sessions and Path(opened).name == "input.png"
     if (
         run.ok
         and passed
-        and original
+        and private_input
         and not warnings
         and not run.host_commands()
         and len(saves) >= 3

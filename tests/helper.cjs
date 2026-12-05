@@ -51,6 +51,16 @@ function command(args) {
 }
 
 module.exports = {
+  // Exercise the real opener with a stand-in for the independently tested
+  // editor supervisor. Both fake editors run entirely inside the fixture.
+  picturePlugin(dir) {
+    const bin = path.join(dir, "plugin", "bin")
+    fs.mkdirSync(path.join(bin, os.machine()), { recursive: true })
+    fs.symlinkSync(prefix()[0], path.join(bin, os.machine(), "foamy-notification-center-helper"))
+    fs.copyFileSync(path.join(root, "bin", "open-notification-image"), path.join(bin, "open-notification-image"))
+    fs.writeFileSync(path.join(bin, "edit-notification-image"), '#!/bin/bash\nif command -v omasnap >/dev/null; then exec omasnap "$1"; fi\nexec tensaku-edit "$1"\n', { mode: 0o700 })
+    return path.dirname(bin)
+  },
   command,
   isolated,
   spawnSync(args, options = {}) {

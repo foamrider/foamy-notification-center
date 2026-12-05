@@ -333,12 +333,18 @@ Item {
   }
 
   property bool pressingAction: false
-  function pressAction(row, index) {
+  function pressAction(row, index, visit) {
+    if (row && row.fileAction === "screenshot-buttons") {
+      if (!pressingAction && (index === 0 || index === 1))
+        focusNotification(row, true, index === 1 ? "edit-screenshot" : "view-image", visit)
+      return
+    }
     // liveActions holds buttons only while foamyApproves: distrustPeer and
     // refreshLiveActions empty it otherwise, so a listed button is the gate.
     if (pressingAction || focusProc.running || !row || !/^[0-9]+-[0-9]+$/.test(String(row.key)) || !(index >= 0 && index < (liveActions[row.key] || []).length))
       return
     focusError = ""
+    screenshotTarget = null
     pressingAction = true
     var generation = peerGeneration
     peer.call("foamy.notifications", "invokeCenterActionWithApproval", [String(row.key), String(index)], function (ok, output) {
@@ -366,26 +372,29 @@ Item {
   }
 
   property string focusError: ""
+  property var screenshotTarget: null
   property var focusEntry: null
   property bool invokingDefault: false
   // The peerGeneration a click asked Foamy under: a reply from a Foamy that
   // was replaced since counts for nothing.
   property int focusGeneration: 0
+  property string pictureIntent: ""
   property bool openingFile: false
   // A successful focus may dismiss only the version the user clicked.
   property string focusRevision: ""
   signal focusCompleted
 
-  function runFocusCommand(argv) {
-    focusProc.command = ["timeout", "--kill-after=1s", "5s"].concat(argv)
+  function runFocusCommand(argv, deadline) {
+    focusProc.command = ["timeout", "--kill-after=1s", deadline || "5s"].concat(argv)
     focusProc.launched = true
     focusProc.running = true
   }
 
-  function focusNotification(row, useDefault) {
-    if (focusProc.running || !row || !/^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$/.test(String(row.key)))
+  function focusNotification(row, useDefault, intent, visit) {
+    if (pressingAction || focusProc.running || !row || !/^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$/.test(String(row.key)))
       return
     focusError = ""
+    screenshotTarget = null
     focusEntry = row
     openingFile = false
     focusRevision = typeof row.revision === "string" && /^[0-9a-f]{64}$/.test(row.revision) ? row.revision : ""
@@ -393,7 +402,18 @@ Item {
       focusSendingApp()
       return
     }
-    if (!foamyApproves) {
+    // Fixed image actions, including Omasnap's live buttons, must open the
+    // snapshot of this revision. A live peer would execute the sender's argv.
+    if (row.fileAction === "screenshot-buttons" || row.fileAction === "edit-screenshot") {
+      screenshotTarget = {
+        key: row.key,
+        revision: focusRevision,
+        visit: visit
+      }
+      focusWithoutAction(intent || (row.fileAction === "edit-screenshot" ? "edit-screenshot" : "view-image"))
+      return
+    }
+    if (!foamyApproves || row.fileAction === "view-image") {
       focusWithoutAction()
       return
     }
@@ -405,12 +425,16 @@ Item {
 
   // Without a live action: an accepted archived picture opens with the fixed
   // opener; anything else focuses the sending app.
-  function focusWithoutAction() {
-    var command = Model.fileCommand(focusEntry)
+  function focusWithoutAction(intent) {
+    var command = Model.fileCommand(focusEntry, intent)
     if (command) {
       invokingDefault = false
       openingFile = true
-      runFocusCommand(["bash", root.pluginDir + "/bin/open-notification-image"].concat(command))
+      pictureIntent = intent || ""
+      runFocusCommand(["bash", root.pluginDir + "/bin/open-notification-image"].concat(command), "20s")
+    } else if (intent) {
+      focusError = intent === "edit-screenshot" ? "Could not edit the screenshot. No saved preview is available." : "Couldn’t open this screenshot. The original and saved preview are unavailable."
+      focusEntry = null
     } else
       focusSendingApp()
   }
@@ -460,6 +484,12 @@ Item {
       focusEntry = null
       return
     }
+    if (openingFile && exitStatus === 0 && (exitCode === 6 || exitCode === 7)) {
+      focusError = exitCode === 7 ? "Center cannot verify the cached image because file leases are unavailable. If you still have the original, open it from its folder." : "The image cache is full. Close an editor or wait a minute, then try again."
+      openingFile = false
+      focusEntry = null
+      return
+    }
     if (openingFile && exitStatus === 0 && exitCode === 5) {
       // The row changed since the panel showed it: nothing opens and nothing
       // is removed; the panel reloads to show the present row.
@@ -469,6 +499,12 @@ Item {
       return
     }
     if (openingFile && exitStatus === 0 && (exitCode === 2 || exitCode === 4)) {
+      if (pictureIntent) {
+        focusError = pictureIntent === "edit-screenshot" ? "Could not edit the screenshot. No saved preview is available." : "Couldn’t open this screenshot. The original and saved preview are unavailable."
+        focusEntry = null
+        openingFile = false
+        return
+      }
       // The opener refused the copy, or it is gone: focus the app as for a
       // notification without a picture, keeping the row version the opener
       // answered for ("revision REVISION").
@@ -479,6 +515,13 @@ Item {
       return
     }
     if (succeeded) {
+      const result = String(output || "").trim()
+      if (openingFile && (result === "full-size-preview" || (pictureIntent === "edit-screenshot" && result === "edit-preview"))) {
+        focusError = result === "full-size-preview" ? "Could not prepare the full-size screenshot. Showing the saved preview." : "Couldn’t edit the original. Showing the saved preview."
+        openingFile = false
+        focusEntry = null
+        return
+      }
       // A row leaves history after the opener only while it is still the
       // version the opener saw ("original REVISION", or the revision before
       // the app focus). A row whose copy the viewer is opening ("copy"), or
