@@ -88,7 +88,7 @@ Item {
     signal browserIconsUpdated
     signal peerPreferencesChanged
     signal actionApprovalPending(var visit)
-    signal focusCompleted
+    signal focusCompleted(var visit)
     // "search": the store's answer to "Ada", the two Signal messages.
     property var entries: preview.previewState === "empty-menu" ? [] : preview.previewState === "search" ? preview.sample.slice(0, 2) : preview.sample
     property int unread: preview.previewState === "empty-menu" ? 0 : 2
@@ -104,7 +104,7 @@ Item {
     property bool snoozeAvailable: true
     property bool snoozeBusy: false
     property string snoozeError: ""
-    property string focusError: ""
+    property var lastActionFeedback: null
     // "error": a Clear all that failed, its line under the header.
     property string seenError: ""
     property string removalError: preview.previewState === "error" ? "Could not clear notifications. Try again." : ""

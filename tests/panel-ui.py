@@ -72,7 +72,7 @@ ShellRoot {
     signal browserIconsUpdated
     signal peerPreferencesChanged
     signal actionApprovalPending(var visit)
-    signal focusCompleted
+    signal focusCompleted(var visit)
     property var entries: []
     property int unread: 0
     property bool unreadCapped: false
@@ -88,7 +88,7 @@ ShellRoot {
     property bool snoozeAvailable: true
     property bool snoozeBusy: false
     property string snoozeError: ""
-    property string focusError: ""
+    property var lastActionFeedback: null
     property var screenshotTarget: null
     property string seenError: ""
     property string removalError: ""
@@ -107,8 +107,11 @@ ShellRoot {
     property int actionIndex: -1
     function pressAction(row, index, visit) {
       actionIndex = index
-      focusError = ""
       screenshotTarget = {key: row.key, revision: row.revision, visit: visit}
+      reportScreenshotError("")
+    }
+    function reportScreenshotError(message) {
+      lastActionFeedback = Object.assign({message: message}, screenshotTarget)
     }
     // Foamy's always-allowed commands (Service.qml): none from this stand-in.
     property bool foamyApproves: false
@@ -359,19 +362,20 @@ ShellRoot {
         }, "the footer is inside the open panel")
         mouseClick(buttons[1], buttons[1].width / 2, buttons[1].height / 2)
         same(store.actionIndex, 1, "the second button requests Edit")
-        store.focusError = "Couldn’t edit the original. Showing the saved preview."
+        var message = "Couldn’t edit the original. Showing the saved preview."
+        store.reportScreenshotError(message)
         var card = footer.parent
         var line = findChild(card, "notificationActionError")
-        waitUntil(function() { return line && line.visible && line.text === store.focusError }, "Edit explains the fallback on the clicked card")
+        waitUntil(function() { return line && line.visible && line.text === message }, "Edit explains the fallback on the clicked card")
         var header = findChild(panel.view, "notificationError")
-        check(!header.visible && texts(panel.view).filter(function(t) { return t === store.focusError }).length === 1,
+        check(!header.visible && texts(panel.view).filter(function(t) { return t === message }).length === 1,
               "the explanation appears only on this card")
         check(line.y >= footer.y + footer.height && line.y + line.height <= card.height, "the message fits below the buttons")
         check(Qt.colorEqual(line.color, FoamyPalette.onSurface(FoamyPalette.error)), "the message uses the theme error color")
         same(line.Accessible.role, Accessible.AlertMessage, "the message is an accessible alert")
         var clicked = store.screenshotTarget.key
         store.show(rows.map(function(r) { return r.key === clicked ? Object.assign({}, r, {revision: "b".repeat(64)}) : r }))
-        waitUntil(function() { return !shows(store.focusError) }, "a replacement notification does not inherit the message")
+        waitUntil(function() { return !shows(message) }, "a replacement notification does not inherit the message")
         store.show(rows)
         panel.keyCatcher.forceActiveFocus()
         keyClick(Qt.Key_Down)
@@ -379,14 +383,14 @@ ShellRoot {
         var cursor = panel.cursorIndex
         keyClick(Qt.Key_1)
         same(store.actionIndex, 0, "the keyboard retries Open")
-        store.focusError = "Couldn’t open this screenshot. The original and saved preview are unavailable."
-        waitUntil(function() { return shows(store.focusError) }, "the keyboard action shows its error")
+        message = "Couldn’t open this screenshot. The original and saved preview are unavailable."
+        store.reportScreenshotError(message)
+        waitUntil(function() { return shows(message) }, "the keyboard action shows its error")
         check(panel.keyCatcher.activeFocus && panel.cursorIndex === cursor, "the error leaves keyboard focus on the same row")
         closePanel()
         openPanel()
-        store.focusError = "Couldn’t open this screenshot. The original and saved preview are unavailable."
-        check(!shows(store.focusError), "a late result from the previous visit stays out of the reopened panel")
-        store.focusError = ""
+        store.reportScreenshotError(message)
+        check(!shows(message), "a late result from the previous visit stays out of the reopened panel")
       }
 
       function test_loading_empty_and_error_lines() {

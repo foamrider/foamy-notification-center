@@ -5,7 +5,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const test = require('node:test')
-const Model = require('./qml-process.cjs').loadJs('Model.js')
+const { loadJs, readonlyBinding } = require('./qml-process.cjs')
+const Model = loadJs('Model.js')
 const source = fs.readFileSync(path.join(__dirname, '../Service.qml'), 'utf8')
 const plain = value => JSON.parse(JSON.stringify(value))
 
@@ -15,12 +16,14 @@ function service(answers, held) {
   const state = vm.createContext({
     Model, sourceKind: 'foamy', foamyApproves: true, peerGeneration: 0, liveActions: {}, liveActionsLoading: false, liveActionsAgain: false,
     approvedCommands: { state: 'loading', commands: [] }, approvalsError: '', approvalsLoading: false, approvalsAgain: false,
-    pressingAction: false, focusError: '', focusProc: { running: false },
-    focusCompleted() { events.push('completed') }, actionApprovalPending(visit) { events.push(visit) },
+    rowAction: null, lastActionFeedback: null, focusProc: { running: false },
+    focusCompleted(visit) { events.push(visit === undefined || visit === null ? 'completed' : { completed: visit }) }, actionApprovalPending(visit) { events.push(visit) },
     peer: { call(target, method, args, done) { calls.push([target, method, Array.from(args)]); if (held) held.push(done); else done(true, answers[method]) } }
   })
   state.root = state
-  for (const name of ['refreshLiveActions', 'pressAction', 'finishLiveAction', 'refreshApprovedCommands', 'removeApprovedCommand', 'distrustPeer']) {
+  readonlyBinding(source, 'pressingAction', state)
+  readonlyBinding(source, 'focusError', state)
+  for (const name of ['startRowAction', 'actionFailed', 'refreshLiveActions', 'pressAction', 'finishLiveAction', 'refreshApprovedCommands', 'removeApprovedCommand', 'distrustPeer']) {
     const start = source.indexOf(`  function ${name}(`)
     vm.runInContext(source.slice(start, source.indexOf('\n  }', start) + 4), state)
   }
@@ -76,10 +79,10 @@ test('one press and one refresh run at a time; a busy press says so and refreshe
   held.shift()(true, '{"10-1":["View"]}')
   assert.equal(count('centerActions'), 2)
   // A second press before Foamy answers, or a press while a focus runs, does nothing.
-  state.focusProc.running = true
+  state.rowAction = { phase: 'asking', visit: null }
   state.pressAction({ key: '10-1' }, 0)
   assert.equal(count('invokeCenterActionWithApproval'), 0)
-  state.focusProc.running = false
+  state.rowAction = null
   state.pressAction({ key: '10-1' }, 0); state.pressAction({ key: '10-1' }, 0)
   assert.equal(count('invokeCenterActionWithApproval'), 1)
   held.shift()(true, 'busy')
@@ -338,4 +341,22 @@ test('a late reply from a replaced Foamy changes nothing', () => {
     answer(held, calls, 'invokeCenterActionWithApproval', true, 'approval')
     assert.equal(state.focusError, ''); assert.equal(state.pressingAction, false)
   }
+})
+
+// One Service serves every monitor's panel: a delayed answer names the
+// visit that pressed, never whichever panel is open when it arrives.
+test('a delayed press answer belongs to the visit that pressed', () => {
+  const held = []
+  const { state, calls, events } = service({}, held)
+  state.refreshLiveActions(); held.shift()(true, '{"10-1":["View"],"10-2":["View"]}')
+  const first = { name: 'first' }, second = { name: 'second' }
+  state.pressAction({ key: '10-1' }, 0, first)
+  assert.equal(state.rowAction.visit, first); assert.equal(state.pressingAction, true)
+  state.pressAction({ key: '10-2' }, 0, second)
+  assert.equal(calls.filter(call => call[1] === 'invokeCenterActionWithApproval').length, 1, 'the second visit waits')
+  held.shift()(true, 'invoked')
+  assert.deepEqual(events, [{ completed: first }]); assert.equal(state.rowAction, null)
+  state.pressAction({ key: '10-2' }, 0, second)
+  held.shift()(true, 'unavailable')
+  assert.equal(state.focusError, 'This action is no longer available.'); assert.equal(state.lastActionFeedback.visit, second)
 })
