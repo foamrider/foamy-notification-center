@@ -161,17 +161,19 @@ MODEL_CHECK
       }
       function test_untrusted_app_icons_are_not_loaded(){
         var appIcon=findChild(card,"notificationAppIcon"),trusted=root.entry.appIcon
-        var letter=function(){for(var i=0;i<appIcon.parent.children.length;i++){var c=appIcon.parent.children[i];if(c.text!==undefined&&c.visible)return c.text}return ""}
+        var visibleGlyph=function(){for(var i=0;i<appIcon.parent.children.length;i++){var c=appIcon.parent.children[i];if(c.text!==undefined&&c.visible)return c.text}return ""}
         var use=function(icon){root.entry=Object.assign({},root.entry,{appIcon:icon})}
         root.overrideSource=""
-        // Only the archive's own copies load here; the letter shows instead.
+        // Rejected icon paths leave the default bell visible.
         for(var value of [OUTSIDE_URI,OUTSIDE_PATH,card.storeImages+"../escaped.png",card.storeImages+"x/../../escaped.png","https://example.test/a.png","image://icon/foot","/etc/hostname"]){
           use(value)
           same(card.iconSource,"","header icon for "+value);same(String(appIcon.source),"","loaded image for "+value)
-          check(!appIcon.visible,"no image shows for "+value);same(letter(),"V","letter for "+value)
+          check(!appIcon.visible,"no image shows for "+value);same(visibleGlyph(),String.fromCodePoint(0xf009a),"default bell for "+value)
         }
+        root.entry=Object.assign({},root.entry,{glyph:"★"})
+        same(visibleGlyph(),"★","the archived app glyph replaces the default bell")
         use(trusted);tryCompare(appIcon,"status",Image.Ready);same(String(appIcon.source),trusted,"the archive's own copy loads")
-        check(appIcon.visible,"the archive's own copy shows");same(letter(),"","no letter beside the archive's own copy")
+        check(appIcon.visible,"the archive's own copy shows");same(visibleGlyph(),"","no glyph beside the archive's own copy")
       }
     }
   }
