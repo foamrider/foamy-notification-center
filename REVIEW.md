@@ -268,14 +268,18 @@ Use the rows that apply; a QML-only plugin needs no Rust toolchain.
   Quickshell buffers the whole line or stream before QML sees it, and a
   chunk-mode parser can split a UTF-8 character. Bound the producer instead
   (a fixed `head -c` wrapper, or a helper that reads with a limit).
-- Qt reads the whole clipboard text on the UI thread, with no byte cap or
-  total deadline, for its own paste and also when the clipboard changes: an
-  editable `TextInput`, or a `TextField` built on it, reads the text on every
-  change to update `canPaste`, with no paste gesture. Never ship an editable
-  one. Use `SafeTextField` for text fields, or a read-only `TextInput` that
-  the plugin edits itself (foamy-lock's password field). In either case,
-  paste through `FoamyClipboard`. Intercepting the paste keys does not remove
-  the read on change.
+- For inline text, use `SafeTextField` or `SafeTextArea`. Route keyboard,
+  menu and middle-click paste through the bounded clipboard helper. Use
+  `FoamyNumberField` for numeric settings. For
+  masked inputs, verify that selection, copy and assistive readback protect
+  the value. Older Qt Quick versions could also read the clipboard on
+  change to update `canPaste`. Qt 6.12.1 checks the offered formats in
+  `QQuickTextInput`. [Qt change](https://github.com/qt/qtdeclarative/commit/ef692a52e3)
+- Review the standard AT-SPI paste method separately. On Qt 6.12.1 the
+  Linux bridge owns clipboard reads on the GUI thread of its process.
+  Changing the roles advertised by a field changes the actions offered
+  to assistive clients. It leaves Qt’s process-wide clipboard handling in
+  place. Check the input process and the plugin’s own paste boundaries. [Qt bridge](https://github.com/qt/qtbase/blob/v6.12.1/src/gui/accessible/linux/atspiadaptor.cpp#L2679-L2688)
 - Validate URL schemes, origins and redirects for the intended operation.
   Do not forward credentials across origins. Bound delivered and decompressed
   bytes and decoded image dimensions; a remote `Image.source` or an inline
@@ -404,7 +408,7 @@ remove the row when its rule is retired.
 | [HANCORE: Media provenance](https://github.com/omacom/omarchy-plugin-marketplace/issues/14501#issuecomment-6755462397) | Pins and an author's local rebuild do not replace independently verifiable build evidence. |
 | [HANCORE: Media tooltip](https://github.com/omacom/omarchy-plugin-marketplace/issues/14501#issuecomment-6765150976) and [Notifications tooltip](https://github.com/omacom/omarchy-plugin-marketplace/issues/13972#issuecomment-6710458899) | Follow metadata to the host's AutoText sink; safe primary labels do not protect a tooltip. |
 | [HANCORE: Menu response size](https://github.com/omacom/omarchy-plugin-marketplace/issues/14144#issuecomment-6705753414) and [GitHub clipboard](https://github.com/omacom/omarchy-plugin-marketplace/issues/10938#issuecomment-6100592043) | Bound the transport before the shell buffers the body, not only the parsed value. |
-| [HANCORE: Lock clipboard change](https://github.com/omacom/omarchy-plugin-marketplace/issues/13968#issuecomment-6912287557) | An editable Qt text input reads the clipboard on every change, so a bounded paste alone does not protect the shell. |
+| [HANCORE: Lock clipboard change](https://github.com/omacom/omarchy-plugin-marketplace/issues/13968#issuecomment-6912287557) | An affected Qt Quick version also read clipboard contents to update paste availability. Verify the packaged Qt version and each clipboard path separately. |
 | [HANCORE: Zendesk sign-out race](https://github.com/omacom/omarchy-plugin-marketplace/issues/14297#issuecomment-6765056811) and [lock-error follow-up](https://github.com/omacom/omarchy-plugin-marketplace/issues/14297#issuecomment-6766306405) | Auth mutations need shared synchronization; a failed lock must not become a successful logout. |
 | [HANCORE: Syncthing ownership follow-up](https://github.com/omacom/omarchy-plugin-marketplace/issues/8971#issuecomment-5856630260) | Creation markers do not authorize deletion of later user edits. |
 | [foamy-kit test rework](https://github.com/foamrider/foamy-kit/commit/3b3cf5e8431f752f6e144d434849e1dd4a94897c) and the same merge in each plugin, November 2026 | About 600 tests in 21 repositories were removed: they asserted source text, mirrored the code, repeated a kit test or could not fail. Ask for the proof that a test fails when the test is written. |

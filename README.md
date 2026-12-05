@@ -57,7 +57,11 @@ omarchy plugin add https://github.com/foamrider/foamy-notification-center.git --
 - **More options → Snooze notifications** offers 30 minutes, 1 hour, 4 hours,
   or resume all snoozed senders. It appears only when the daemon supports timed
   snooze (Foamy Notifications); stock Omarchy has DND but no
-  timed snooze, so the item is hidden there.
+  timed snooze, so the item is hidden there. If Foamy reports a save failure,
+  the panel and bell tooltip explain that changes apply only to this session.
+  The Center reads the optional `settingsPersistenceError` string from
+  `preferences` when Foamy sends `peerChanged preferences`. A successful
+  save or reload clears the warning.
 - Scrolling to the end loads the next 500 notifications; search covers the
   whole archive, not just the loaded part.
 - Clear all stays next to search in the header and is hidden while the search
@@ -271,12 +275,16 @@ notifications, or 24 hours, and the row then falls back as below.
 
 Foamy runs an Omarchy click command or `--action` button only after you
 approved that exact command in its own prompt, also for a click here: the
-first time, the click opens Foamy's prompt above its pop-ups, nothing runs and
-this list shows "Approve or cancel the command in the pop-up notification."
-When Foamy answers `checking` (it asks its helper whether the command is
-always allowed, then runs it or opens its prompt), the panel closes as after a
-click that ran, so the prompt is not hidden behind it.
-The entry stays until the command ran. The center asks Foamy to run a click or
+first time, Foamy checks its list and asks you to approve or cancel in the
+pop-up notification. The panel keeps your search and selection while Foamy
+checks the command or waits for your answer. A brief hint directs you to
+Notifications, whose approval prompt may appear on another monitor. Cancel
+leaves the entry in place. If Foamy reports that it handled the notification, the center
+removes the entry. After **Allow once**, the panel stays open because the
+peer reports handled keys before launch and does not identify the originating
+click. An immediate `invoked` reply closes the panel. If an
+action request times out or returns an unknown reply, the panel stays open
+and explains that it could not confirm the outcome. The center asks Foamy to run a click or
 a button only when Foamy's latest `storeInfo` answer has `"commandApproval":
 true`, and only through `invokeDefaultWithApproval` and
 `invokeCenterActionWithApproval`, which only a Foamy with the prompt has. While

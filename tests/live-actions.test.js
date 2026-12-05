@@ -16,11 +16,11 @@ function service(answers, held) {
     Model, sourceKind: 'foamy', foamyApproves: true, peerGeneration: 0, liveActions: {}, liveActionsLoading: false, liveActionsAgain: false,
     approvedCommands: { state: 'loading', commands: [] }, approvalsError: '', approvalsLoading: false, approvalsAgain: false,
     pressingAction: false, focusError: '', focusProc: { running: false },
-    focusCompleted() { events.push('completed') },
+    focusCompleted() { events.push('completed') }, actionApprovalPending(visit) { events.push(visit) },
     peer: { call(target, method, args, done) { calls.push([target, method, Array.from(args)]); if (held) held.push(done); else done(true, answers[method]) } }
   })
   state.root = state
-  for (const name of ['refreshLiveActions', 'pressAction', 'refreshApprovedCommands', 'removeApprovedCommand', 'distrustPeer']) {
+  for (const name of ['refreshLiveActions', 'pressAction', 'finishLiveAction', 'refreshApprovedCommands', 'removeApprovedCommand', 'distrustPeer']) {
     const start = source.indexOf(`  function ${name}(`)
     vm.runInContext(source.slice(start, source.indexOf('\n  }', start) + 4), state)
   }
@@ -102,11 +102,12 @@ test('a Foamy that does not state its approval gate gets no button presses', () 
   assert.deepEqual(calls, []); assert.deepEqual(plain(state.liveActions), {})
 })
 
-test('a press Foamy is checking closes the panel like a run', () => {
+test('a press Foamy is checking leaves the panel open', () => {
   const { state, calls, events } = service({ centerActions: '{"10-1":["Mark as read"]}', invokeCenterActionWithApproval: 'checking' })
   state.refreshLiveActions()
-  state.pressAction({ key: '10-1' }, 0)
-  assert.deepEqual(events, ['completed']); assert.equal(state.focusError, ''); assert.equal(state.pressingAction, false)
+  const visit = {}
+  state.pressAction({ key: '10-1' }, 0, visit)
+  assert.deepEqual(events, [visit]); assert.equal(state.focusError, ''); assert.equal(state.pressingAction, false)
   assert.equal(calls.at(-1)[1], 'invokeCenterActionWithApproval')
 })
 
@@ -136,9 +137,10 @@ test('a press waiting on a replaced Foamy lets the next press go and its answer 
 test('a press Foamy holds for approval shows why and changes nothing', () => {
   const { state, calls, events } = service({ centerActions: '{"10-1":["Mark as read"]}', invokeCenterActionWithApproval: 'approval' })
   state.refreshLiveActions()
-  state.pressAction({ key: '10-1' }, 0)
-  assert.equal(state.focusError, 'Approve or cancel the command in the pop-up notification.')
-  assert.deepEqual(events, []); assert.equal(state.pressingAction, false)
+  const visit = {}
+  state.pressAction({ key: '10-1' }, 0, visit)
+  assert.equal(state.focusError, '')
+  assert.deepEqual(events, [visit]); assert.equal(state.pressingAction, false)
   assert.deepEqual(plain(state.liveActions), { '10-1': ['Mark as read'] })
   assert.equal(calls.at(-1)[1], 'invokeCenterActionWithApproval', 'the buttons are not re-read')
 })
@@ -266,13 +268,18 @@ test('a Foamy that changes, is not ready or does not state its gate is not asked
   assert.deepEqual(plain(late.state.liveActions), {})
 })
 
-// An older Foamy has no invokeCenterActionWithApproval: the press fails and nothing ran.
-test('a press reaches only the name an older Foamy does not have', () => {
-  const { state, calls, events } = service({ centerActions: '{"10-1":["Mark as read"]}' })
-  state.refreshLiveActions()
-  state.pressAction({ key: '10-1' }, 0)
-  assert.deepEqual(calls.map(call => call[1]), ['centerActions', 'invokeCenterActionWithApproval', 'centerActions'])
-  assert.deepEqual(events, []); assert.equal(state.focusError, 'This action is no longer available.')
+test('a button with an inconclusive outcome stays available and reports the uncertainty', () => {
+  for (const [ok, output] of [[false, 'unavailable'], [true, ''], [true, 'unexpected']]) {
+    const held = [], { state, calls, events } = service({}, held)
+    state.refreshLiveActions()
+    held.shift()(true, '{"10-1":["View"]}')
+    state.pressAction({ key: '10-1' }, 0)
+    held.shift()(ok, output)
+    assert.deepEqual(events, [])
+    assert.equal(state.focusError, 'Could not confirm whether the notification action ran.')
+    assert.deepEqual(plain(state.liveActions), { '10-1': ['View'] })
+    assert.deepEqual(calls.map(call => call[1]), ['centerActions', 'invokeCenterActionWithApproval'])
+  }
 })
 
 // Each look at the peer (distrustPeer) has a number; a reply to a question

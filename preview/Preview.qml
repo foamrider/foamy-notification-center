@@ -87,6 +87,7 @@ Item {
     signal entriesReset
     signal browserIconsUpdated
     signal peerPreferencesChanged
+    signal actionApprovalPending(var visit)
     signal focusCompleted
     // "search": the store's answer to "Ada", the two Signal messages.
     property var entries: preview.previewState === "empty-menu" ? [] : preview.previewState === "search" ? preview.sample.slice(0, 2) : preview.sample
@@ -98,6 +99,7 @@ Item {
     property string loadError: ""
     property bool doNotDisturb: false
     property bool dndBusy: false
+    property bool settingsPersistenceFailed: false
     property string dndError: ""
     property bool snoozeAvailable: true
     property bool snoozeBusy: false

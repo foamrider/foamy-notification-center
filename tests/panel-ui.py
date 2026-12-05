@@ -42,7 +42,7 @@ import harness  # foamy-kit's preview/harness.py
 
 PLUGIN = Path(__file__).resolve().parents[1]
 # Test functions in SHELL; QtTest's count at completion includes one entry of its own.
-CASES = 20
+CASES = 21
 
 SHELL = r"""
 import QtQuick
@@ -71,6 +71,7 @@ ShellRoot {
     signal entriesReset
     signal browserIconsUpdated
     signal peerPreferencesChanged
+    signal actionApprovalPending(var visit)
     signal focusCompleted
     property var entries: []
     property int unread: 0
@@ -82,6 +83,7 @@ ShellRoot {
     property string loadError: ""
     property bool doNotDisturb: false
     property bool dndBusy: false
+    property bool settingsPersistenceFailed: false
     property string dndError: ""
     property bool snoozeAvailable: true
     property bool snoozeBusy: false
@@ -127,7 +129,11 @@ ShellRoot {
     function clearAll() {}
     function toggleDnd() { dndToggles++ }
     function snoozeAll(minutes) {}
-    function focusNotification(row, useDefault) {}
+    property bool promptOpen: false
+    function focusNotification(row, useDefault, intent, visit) {
+      promptOpen = true
+      actionApprovalPending(visit)
+    }
     // A new list read: the service replaces `entries` and resets the view.
     function show(rows) { entries = rows; entriesReset() }
   }
@@ -291,6 +297,35 @@ ShellRoot {
         mouseClick(button, button.width / 2, button.height / 2, Qt.LeftButton)
         waitUntil(function() { return panel.opened }, "a left click opens the panel")
         same(store.dndToggles, 1, "a left click does not toggle silence")
+      }
+
+      function test_approval_hint_belongs_to_one_visit() {
+        store.show(shell.entries(2, true))
+        openPanel()
+        var oldVisit = panel.actionVisit
+        closePanel()
+        openPanel()
+        var line = findChild(panel.view, "notificationError")
+        store.actionApprovalPending(oldVisit)
+        same(line.visible, false, "a late reply stays out of the new visit")
+        panel.startSearch()
+        panel.search.text = "Message"
+        store.entriesQuery = "Message"
+        store.show(shell.entries(2, true))
+        panel.keyCatcher.forceActiveFocus()
+        panel.moveCursor(0, 1)
+        panel.moveCursor(0, 1)
+        var cursor = panel.cursorIndex
+        var key = panel.rows[cursor].entry.key
+        keyClick(Qt.Key_Return)
+        waitUntil(function() { return store.promptOpen }, "Enter opens the peer approval")
+        check(line.visible && line.text.indexOf("Notifications") >= 0, "the hint directs the user to Notifications")
+        check(line.Accessible.role !== Accessible.AlertMessage, "an approval check is ordinary guidance")
+        store.promptOpen = false  // The peer cancels without replying to the Center.
+        waitUntil(function() { return !line.visible }, "guidance clears even when Cancel sends no reply")
+        same(panel.search.text, "Message", "Cancel keeps the search")
+        same(panel.rows[panel.cursorIndex].entry.key, key, "Cancel keeps the selected row")
+        check(panel.opened, "the hint never closes the panel")
       }
 
       function test_ipc_target_opens_and_closes() {

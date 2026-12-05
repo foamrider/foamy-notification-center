@@ -141,6 +141,8 @@ Item {
   function distrustPeer() {
     peerGeneration++
     peerApproves = false
+    persistenceReading = false
+    persistenceAgain = false
     liveActions = ({})
     liveActionsLoading = false
     liveActionsAgain = false
@@ -198,6 +200,7 @@ Item {
     var same = kind === sourceKind && JSON.stringify(info) === JSON.stringify(sourceInfo)
     sourceKind = kind
     sourceInfo = info
+    refreshSettingsPersistence()
     if (same && watchProc.running)
       return
     sourceRestartPending = true
@@ -354,21 +357,27 @@ Item {
         return
       root.pressingAction = false
       var result = ok ? String(output || "").trim() : ""
-      // Foamy persists handling, runs the action and tells us `handled`;
-      // "checking": Foamy asks its helper, then runs the command or opens
-      // its prompt on the pop-ups' output, so the panel makes way for it.
-      if (result === "invoked" || result === "checking") {
-        root.focusCompleted()
-        return
-      }
-      // Foamy shows its approval prompt; nothing ran, and nothing changes here.
-      if (result === "approval") {
-        root.focusError = "Approve or cancel the command in the pop-up notification."
-        return
-      }
-      root.focusError = result === "busy" ? "This notification is already being opened. Try again." : "This action is no longer available."
-      root.refreshLiveActions()
+      root.finishLiveAction(result, visit)
+      if (result === "busy" || result === "unavailable" || result === "invalid")
+        root.refreshLiveActions()
     })
+  }
+
+  // Only an immediate invocation closes the panel. A later handled(keys)
+  // updates history; Foamy sends no result to the center when a user cancels.
+  function finishLiveAction(result, visit) {
+    if (result === "invoked")
+      root.focusCompleted()
+    else if (result === "checking" || result === "approval")
+      root.actionApprovalPending(visit)
+    else if (result === "busy")
+      focusError = "This notification is already being opened. Try again."
+    else if (result === "unavailable")
+      focusError = "This action is no longer available."
+    else if (result === "invalid")
+      focusError = "The notification action request was invalid."
+    else
+      focusError = "Could not confirm whether the notification action ran."
   }
 
   property string focusError: ""
@@ -382,6 +391,8 @@ Item {
   property bool openingFile: false
   // A successful focus may dismiss only the version the user clicked.
   property string focusRevision: ""
+  signal actionApprovalPending(var visit)
+  property var focusVisit: null
   signal focusCompleted
 
   function runFocusCommand(argv, deadline) {
@@ -413,11 +424,13 @@ Item {
       focusWithoutAction(intent || (row.fileAction === "edit-screenshot" ? "edit-screenshot" : "view-image"))
       return
     }
-    if (!foamyApproves || row.fileAction === "view-image") {
+    // Rows imported from stock have no Foamy action identity.
+    if (!foamyApproves || String(row.key).startsWith("stock-") || row.fileAction === "view-image") {
       focusWithoutAction()
       return
     }
     invokingDefault = true
+    focusVisit = visit
     focusGeneration = peerGeneration
     // Probe the running daemon, not an installed plugin that may be disabled.
     runFocusCommand(["omarchy-shell", "foamy.notifications", "invokeDefaultWithApproval", String(row.key)])
@@ -460,28 +473,15 @@ Item {
         focusEntry = null
         return
       }
-      var result = String(output || "").trim()
-      if (succeeded && result === "busy") {
-        focusError = "This notification is already being opened. Try again."
-        focusEntry = null
-        return
-      }
-      if (succeeded && result === "approval") {
-        // Foamy shows its approval prompt; nothing ran, and nothing changes here.
-        focusError = "Approve or cancel the command in the pop-up notification."
-        focusEntry = null
-        return
-      }
-      if (!succeeded || result !== "invoked" && result !== "checking") {
-        // Live sender actions take priority.
+      const result = succeeded ? String(output || "").trim() : ""
+      // An unanswered request might already have run. Only an explicit
+      // unavailable reply lets the fixed opener or app focus take over.
+      if (result === "unavailable") {
         focusWithoutAction()
         return
       }
-      // The daemon owns durable handling of its callback and acknowledges
-      // removal. "checking": it asks its helper, then runs the command or
-      // opens its prompt on the pop-ups' output.
-      root.focusCompleted()
       focusEntry = null
+      finishLiveAction(result, focusVisit)
       return
     }
     if (openingFile && exitStatus === 0 && (exitCode === 6 || exitCode === 7)) {
@@ -643,7 +643,7 @@ Item {
 
   // `launched`: started and not finished yet. A command that can't start
   // (Quickshell emits no exited() then, only running -> false) ends like a
-  // failed one, 127: the next fallback runs or the error shows. After exited()
+  // failed one, 127, and the error shows. After exited()
   // (which may start the next step) running -> false finds nothing launched.
   Process {
     id: focusProc
@@ -978,6 +978,48 @@ Item {
   }
 
   // Ordinary plugins use the public IPC commands, not the bar-only service proxy.
+  // The daemon changes DND and snooze for the session before its file save
+  // completes. It publishes the disk result through preferences separately.
+  property bool settingsPersistenceFailed: false
+  property bool persistenceReading: false
+  property bool persistenceAgain: false
+  onPeerPreferencesChanged: refreshSettingsPersistence()
+  function refreshSettingsPersistence() {
+    if (sourceKind !== "foamy") {
+      settingsPersistenceFailed = false
+      return
+    }
+    if (persistenceReading) {
+      persistenceAgain = true
+      return
+    }
+    persistenceReading = true
+    const generation = peerGeneration
+    peer.call("foamy.notifications", "preferences", [], function (ok, output) {
+      if (generation !== root.peerGeneration)
+        return
+      root.persistenceReading = false
+      if (root.sourceKind !== "foamy")
+        return
+      // An event during this read needs a newer answer (including recovery).
+      if (root.persistenceAgain) {
+        root.persistenceAgain = false
+        root.refreshSettingsPersistence()
+        return
+      }
+      if (!ok || typeof output !== "string" || output.length > 65536)
+        return
+      try {
+        const reply = JSON.parse(output)
+        if (reply && reply.settings && typeof reply.settings === "object" && !Array.isArray(reply.settings)) {
+          // Released peers omit the field. Never put peer text in the bar.
+          if (reply.settingsPersistenceError === undefined || typeof reply.settingsPersistenceError === "string")
+            root.settingsPersistenceFailed = !!reply.settingsPersistenceError
+        }
+      } catch (e) { /* Keep the last confirmed status until the next preferences read. */ }
+    })
+  }
+
   property bool doNotDisturb: false
   property bool dndKnown: false
   property string dndError: ""
@@ -1053,6 +1095,8 @@ Item {
         minutes = 0
         launched = true
         running = true
+      } else {
+        root.refreshSettingsPersistence()
       }
       root.refreshDnd()
     }
@@ -1101,6 +1145,8 @@ Item {
     onExited: function (exitCode, exitStatus) {
       launched = false
       root.applyDndResult(exitCode, exitStatus, dndOutput.text)
+      if (command[2] === "toggleDnd" && !root.dndError)
+        root.refreshSettingsPersistence()
       root.refreshSnooze()
     }
     onRunningChanged: if (!running && launched) {

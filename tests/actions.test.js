@@ -16,7 +16,7 @@ const activate = panel.slice(start, panel.indexOf("\n  }", start) + 4)
 
 function view(mode = "Auto") {
   const state = vm.createContext({
-    clickAction: mode, Model, store: { focusNotification(row, useDefault) { state.delegated.push([row, useDefault]) } }, omarchyPath: "/omarchy",
+    clickAction: mode, approvalHint: {stop() {}}, Model, store: { focusNotification(row, useDefault) { state.delegated.push([row, useDefault]) } }, omarchyPath: "/omarchy",
     actions: [], images: [], delegated: [], removed: [], closed: 0,
     Util: { execArgv(argv) { state.actions.push(argv) } },
     Quickshell: { execDetached(argv) { state.images.push(argv) } },
@@ -154,21 +154,39 @@ test("a picture click is offered only for a row with an accepted copy, and passe
 
 const serviceSource = fs.readFileSync(path.join(__dirname, "../Service.qml"), "utf8")
 const { focusService } = require("./qml-process.cjs")
-// Only a Foamy with the approval prompt has invokeDefaultWithApproval: an
-// older one that replaced it answers "Function not found." and runs nothing.
-test("live actions skip focus; missing, stock and older daemons use stock focus",()=>{
- for(const output of ["unavailable","Target not found.","Function not found.",""]) {
-  const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi"})
-  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefaultWithApproval","100-1"])
-  state.focusProc.running=false;state.finishFocus(0,0,output)
-  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
-  assert.equal(state.removed.length,0)
-  state.focusProc.running=false;state.finishFocus(0,0,"")
-  assert.deepEqual(Array.from(state.removed),[]);assert.equal(state.completed,1)
- }
- const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi"})
- state.focusProc.running=false;state.finishFocus(0,0,"invoked")
- assert.equal(state.invokingDefault,true);assert.equal(state.removed.length,0);assert.equal(state.completed,1)
+test("a confirmed unavailable default focuses the app, and an invoked default completes directly", () => {
+  const row = { key: "100-1", app: "Vivaldi", revision: SHOWN }
+  const state = focusService()
+  state.focusNotification(row)
+  assert.deepEqual(Array.from(state.focusProc.command), ["timeout", "--kill-after=1s", "5s", "omarchy-shell", "foamy.notifications", "invokeDefaultWithApproval", row.key])
+  state.focusProc.running = false
+  state.finishFocus(0, 0, "unavailable")
+  assert.deepEqual(Array.from(state.focusProc.command), ["timeout", "--kill-after=1s", "5s", "bash", "/plugin/bin/focus-notification-app", "/omarchy", row.app])
+  state.focusProc.running = false
+  state.finishFocus(0, 0, "")
+  assert.equal(state.completed, 1)
+  const live = focusService()
+  live.focusNotification(row)
+  live.focusProc.running = false
+  live.finishFocus(0, 0, "invoked")
+  assert.equal(live.completed, 1)
+  assert.equal(live.removed.length, 0)
+})
+
+test("an inconclusive default never starts the picture or app fallback", () => {
+  for (const preview of ["", "file:///s/images/100-1-preview.png"]) {
+    for (const [code, status, reply] of [[124, 0, ""], [1, 0, "unavailable"], [0, 1, "invoked"], [0, 0, ""],
+        [0, 0, "Target not found."], [0, 0, "Function not found."], [0, 0, "unexpected"]]) {
+      const state = focusService()
+      state.focusNotification({ key: "100-1", app: "Vivaldi", preview, revision: SHOWN })
+      state.focusProc.running = false
+      state.finishFocus(code, status, reply)
+      assert.equal(state.focusProc.running, false, "an inconclusive action started a second command")
+      assert.equal(state.completed, 0)
+      assert.equal(state.openedProc.running, false)
+      assert.equal(state.focusError, "Could not confirm whether the notification action ran.")
+    }
+  }
 })
 // Foamy runs a sender's command only after its own approval prompt
 // (storeInfo.commandApproval); only such a Foamy is asked to run a click.
@@ -181,12 +199,19 @@ test("without Foamy's approval gate a click never asks Foamy to run a command",(
  picture.focusNotification({key:"100-1",app:"omarchy-action",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",fileAction:"edit-screenshot",execArgv:'["unsafe"]',revision:SHOWN})
  assert.deepEqual(Array.from(picture.focusProc.command),["timeout","--kill-after=1s","20s","bash","/plugin/bin/open-notification-image","edit-screenshot","100-1",SHOWN])
 })
-test("a click Foamy is checking closes the panel like a run and opens nothing else",()=>{
- const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"})
+test("a stock archive row still focuses its app after switching to Foamy", () => {
+  const state = focusService()
+  state.focusNotification({ key: "stock-abc", app: "Vivaldi", revision: SHOWN })
+  assert.deepEqual(Array.from(state.focusProc.command).slice(3), ["bash", "/plugin/bin/focus-notification-app", "/omarchy", "Vivaldi"])
+})
+test("a click Foamy is checking keeps the panel open and opens nothing else",()=>{
+ const visit = {}
+ const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"},true,"",visit)
  const asked=Array.from(state.focusProc.command)
  state.focusProc.running=false;state.finishFocus(0,0,"checking")
  assert.deepEqual(Array.from(state.focusProc.command),asked,"no fallback ran")
- assert.equal(state.completed,1);assert.equal(state.focusError,"");assert.equal(state.removed.length,0)
+ assert.equal(state.completed,0);assert.equal(state.focusError,"");assert.equal(state.removed.length,0)
+ assert.equal(state.hintVisit,visit,"approval guidance belongs to the invoking panel visit")
 })
 // A reply from a Foamy that was replaced while the click ran (distrustPeer
 // counted a new peerGeneration) closes nothing, says nothing, falls back to nothing.
@@ -206,12 +231,14 @@ test("a click's reply from a replaced Foamy counts for nothing",()=>{
  }
 })
 test("a click Foamy holds for approval shows why, keeps the entry and opens nothing else",()=>{
- const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"})
+ const visit = {}
+ const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"},true,"",visit)
  const asked=Array.from(state.focusProc.command)
  state.focusProc.running=false;state.finishFocus(0,0,"approval")
- assert.equal(state.focusError,"Approve or cancel the command in the pop-up notification.")
+ assert.equal(state.focusError,"")
  assert.deepEqual(Array.from(state.focusProc.command),asked,"no fallback ran")
  assert.equal(state.focusEntry,null);assert.equal(state.removed.length,0);assert.equal(state.completed,0)
+ assert.equal(state.hintVisit,visit,"approval guidance belongs to the invoking panel visit")
 })
 test("focus failure and busy action retain history; focus-only skips the callback",()=>{
  const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi"},false)
@@ -229,17 +256,17 @@ test("invalid app identity cannot become a stock focus regex",()=>{
  assert.equal(state.focusProc.command[6],"org\\.example\\.App")
 })
 
-test("a focus command that can't start runs the next fallback, then reports the error",()=>{
+test("a failed launch retains the row and a subsequent focus can run",()=>{
  const {processFixture}=require("./qml-process.cjs")
  const state=focusService()
  state.focusProc=processFixture(serviceSource,"focusProc",state,{focusOutput:{text:""}})
  state.focusNotification({key:"100-1",app:"Vivaldi"})
  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefaultWithApproval","100-1"])
- // No timeout / omarchy-shell: no exited(), only running -> false. The stock focus fallback runs.
+ // With no exited() the failed launch still settles and never starts a fallback.
  state.focusProc.failStart()
- assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
- assert.equal(state.focusProc.launched,true);assert.equal(state.focusError,"")
- // The fallback can't start either: the click says so instead of doing nothing.
+ assert.equal(state.focusProc.launched,false)
+ assert.equal(state.focusError,"Could not confirm whether the notification action ran.")
+ state.focusNotification({key:"100-1",app:"Vivaldi"},false)
  state.focusProc.failStart()
  assert.match(state.focusError,/Could not focus the sending app/);assert.equal(state.focusEntry,null)
  assert.equal(state.removed.length,0);assert.equal(state.completed,0)

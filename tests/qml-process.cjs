@@ -69,14 +69,14 @@ function focusService() {
   // foamyApproves: the source is a Foamy that runs commands only after its own approval prompt.
   const state = vm.createContext({foamyApproves: true, peerGeneration: 0, focusGeneration: 0, focusProc: {running: false}, focusEntry: null, focusError: "", invokingDefault: false,
     openingFile: false, pictureIntent: "", pressingAction: false, Model: loadJs("Model.js"), pluginDir: "/plugin", omarchyPath: "/omarchy", removed: [], completed: 0, console,
-    remove(key) { state.removed.push(key) }, focusCompleted() { state.completed++ },
+    remove(key) { state.removed.push(key) }, focusCompleted() { state.completed++ }, actionApprovalPending(visit) { state.hintVisit = visit },
     // The removal after the opener: `opened` runs on openedProc, and a
     // confirmed removal is recorded in `removed` too.
     loads: 0, load() { state.loads++ }, focusRevision: "", activeRemovalKeys: [], pendingRemovalKeys: [], openedQueue: [], openedProc: {running: false, key: ""}, helperUnavailable: false, removalError: "",
     FoamyNative: loadJs("kit/FoamyNative.js"), storeUnavailable() { return false }, removedByHelper(key) { state.removed.push(key) },
     storeCommand(args) { return ["helper"].concat(args) }})
   state.root = state
-  for (const name of ["pressAction", "runFocusCommand", "focusNotification", "focusWithoutAction", "focusSendingApp", "finishFocus",
+  for (const name of ["pressAction", "finishLiveAction", "runFocusCommand", "focusNotification", "focusWithoutAction", "focusSendingApp", "finishFocus",
     "removeOpened", "startOpened", "finishOpened"]) {
     const start = source.indexOf(`  function ${name}(`)
     vm.runInContext(source.slice(start, source.indexOf("\n  }", start) + 4), state)

@@ -68,7 +68,7 @@ test("a silencing command that can't start shows the error instead of a dead tog
   assert.equal(state.doNotDisturb,true);assert.equal(state.dndKnown,true);assert.equal(state.dndError,"");assert.equal(snoozeRefreshes,2)
 })
 test("snooze commands that can't start report an error; a probe that can't start hides snooze",()=>{
-  const state=vm.createContext({snoozeAvailable:true,snoozeError:"",console:{warn(){}},refreshDnd(){ state.dndRefreshes++ },dndRefreshes:0})
+  const state=vm.createContext({snoozeAvailable:true,snoozeError:"",console:{warn(){}},refreshDnd(){ state.dndRefreshes++ },refreshSettingsPersistence(){},dndRefreshes:0})
   state.root=state
   for (const name of ["snoozeAll","refreshSnooze"]) {
     const start=source.indexOf(`  function ${name}(`)
@@ -91,7 +91,7 @@ test("snooze commands that can't start report an error; a probe that can't start
 })
 test("snooze is offered only for a JSON object reply; failed or refused snooze commands report an error",()=>{
   const service=()=>{
-    const state=vm.createContext({snoozeAvailable:true,snoozeError:"",console:{warn(){}},refreshDnd(){ state.dndRefreshes++ },dndRefreshes:0})
+    const state=vm.createContext({snoozeAvailable:true,snoozeError:"",console:{warn(){}},refreshDnd(){ state.dndRefreshes++ },refreshSettingsPersistence(){},dndRefreshes:0})
     state.root=state
     for (const name of ["snoozeAll","refreshSnooze"]) {
       const start=source.indexOf(`  function ${name}(`)
