@@ -2,7 +2,7 @@
 # Hashes are of each file's body (the file without its stamp line);
 # notices, REVIEW.md and kit/i18n-texts.json are hashed whole. tests/kit-check.sh verifies them.
 version 0.18.0
-source 365a075ca8a79719050f21b5b34627b5f42b257a
+source 492b9b9f5124950ae6496950b628d10f74a63e6d
 components FoamyAction,FoamyClickAway,FoamyClipboard,FoamyCursor,FoamyDropdown,FoamyHeader,FoamyHeroBand,FoamyI18n,FoamyIcon,FoamyInfoNote,FoamyIpc,FoamyMenu,FoamyMotion,FoamyNative,FoamyNumberField,FoamyPalette,FoamyPeerIpc,FoamyPopup,FoamyPrefs,FoamySettings,FoamyShadow,FoamyStyle,FoamyText,FoamyTitleAction,FoamyWheelScroll,SafeTextField
 5079c3e4ecd2ca5399dff48f64327729d8e84916a4c73fbcb9e0491b16014990  .github/workflows/checks.yml
 98bd9e4430551129a6f4c309ee8ba59b66514db5ca1d4c5b7151ec308f6d632b  .github/workflows/verify-native.yml
@@ -72,7 +72,7 @@ f33c8ff3e6f096dfbeb42f3bf5ddadd2834b7359f021da210ad8f0bea9c30cf3  kit/rust/foamy
 8432a0e41a49b33ce8fb3a09d48443a69a514b0c61ddd867930c56df2366e2f5  kit/rust/foamy-helper/src/sandbox/tests.rs
 dd0546f3d8d9467e3d8704348ea6b9394c48bfc00ebd5bada3223d379e1a38ae  kit/rust/foamy-helper/src/tls.rs
 0aab5b4b47dd8c8530849b0c9540e4c945789e58661f12480d832348786aee6e  kit/rust/release.toml
-824921f5001a1e69101a6dd998f21bee83fe155c3d1ad82aa376aef6d6fbebb4  kit/tooling/validate.py
+e83cd76752660325da37173f5cc840ad523be2979ff803be2c191c0502ba84fc  kit/tooling/validate.py
 4d8c9ad0403a76291a2c89eff71dcdd370281814bbb9055e9c7bf88961b7d6ac  mise.toml
 30062b8bc91b2af48aa4124370f8b9552b2077ad032173dbf5690de4526c7c0d  ruff.toml
 868af8f99d78154f4ab510eaa594ed9833639b763939a7f47fb38a0070ea6f6e  rust-toolchain.toml
