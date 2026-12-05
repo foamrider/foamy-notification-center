@@ -387,21 +387,21 @@ test('the source is the Foamy store it reports, an older Foamy, or stock, and a 
  const source=fs.readFileSync(path.join(__dirname,'../Service.qml'),'utf8')
  const take=name=>{const start=source.indexOf(`  function ${name}(`);assert.ok(start>=0,name);return source.slice(start,source.indexOf('\n  }',start)+4)}
  const service=answers=>{
-  const ctx=vm.createContext({JSON,Number,String,sourceKind:'',sourceInfo:{},sourceRestartPending:false,calls:[],retries:0,restarts:0,
+  const ctx=vm.createContext({JSON,Number,String,sourceKind:'',sourceInfo:{},sourceRestartPending:false,persistenceReading:false,persistenceAgain:false,calls:[],retries:0,restarts:0,
    watchProc:{running:true},restartWatch:{interval:30000,restart(){ctx.restarts++}},sourceRetry:{restart(){ctx.retries++}},
    peer:{call(target,method,args,done){ctx.calls.push(method);const [ok,output]=answers[method]||[false,''];done(ok,output)}}})
   ctx.root=ctx
   // The approval gate and what was read from the peer (live-actions.test.js).
   // distrustPeer counts a new look at the peer, as Service.qml's does.
   ctx.peerGeneration=0;ctx.distrustPeer=()=>{ctx.peerGeneration++}
-  for(const name of ['resolveSource','useSource']) vm.runInContext(take(name),ctx)
+  for(const name of ['resolveSource','useSource','refreshSettingsPersistence']) vm.runInContext(take(name),ctx)
   return ctx
  }
  const info={layout:'foamy-files',version:2,ready:true,popups:'/p',history:'/h',handled:'/j',state:'/s'}
  // Contract v2: the reported paths; the running watcher stops so it restarts with them.
  let ctx=service({storeInfo:[true,JSON.stringify(info)]});ctx.resolveSource()
  assert.equal(ctx.sourceKind,'foamy');assert.equal(ctx.sourceInfo.popups,'/p');assert.equal(ctx.sourceInfo.state,'/s')
- assert.equal(ctx.watchProc.running,false);assert.equal(ctx.sourceRestartPending,true);assert.deepEqual(ctx.calls,['storeInfo'])
+ assert.equal(ctx.watchProc.running,false);assert.equal(ctx.sourceRestartPending,true);assert.deepEqual(ctx.calls,['storeInfo','preferences'])
  // The same answer again leaves a running watcher alone.
  ctx.watchProc.running=true;ctx.sourceRestartPending=false;ctx.resolveSource()
  assert.equal(ctx.watchProc.running,true);assert.equal(ctx.sourceRestartPending,false);assert.equal(ctx.restarts,0)

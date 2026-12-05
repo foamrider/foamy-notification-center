@@ -1,4 +1,4 @@
-# foamy-kit 0.18.1 cc03a1730c17fe99c306c777eb6f0fd5252303ac6aa095f0feb677dc39fde4b2 — do not edit; change foamy-kit and run sync
+# foamy-kit 0.19.1 2dc4cef3c5b992bd45c9a06a587f902fcaab406ee8c831f1ffa011f455c4f759 — do not edit; change foamy-kit and run sync
 FoamyAction 1.0 FoamyAction.qml
 FoamyBusyIcon 1.0 FoamyBusyIcon.qml
 FoamyClickAway 1.0 FoamyClickAway.qml
@@ -13,20 +13,24 @@ FoamyIcon 1.0 FoamyIcon.qml
 FoamyInfoNote 1.0 FoamyInfoNote.qml
 FoamyIpc 1.0 FoamyIpc.qml
 FoamyIpcPreference 1.0 FoamyIpcPreference.qml
+FoamyMember 1.0 FoamyMember.qml
 FoamyMenu 1.0 FoamyMenu.qml
 FoamyMenuItem 1.0 FoamyMenuItem.qml
 singleton FoamyMotion 1.0 FoamyMotion.qml
 FoamyNumberField 1.0 FoamyNumberField.qml
+FoamyNumberInput 1.0 FoamyNumberInput.qml
 singleton FoamyPalette 1.0 FoamyPalette.qml
 FoamyPeerIpc 1.0 FoamyPeerIpc.qml
 FoamyPopup 1.0 FoamyPopup.qml
 FoamyPrefsQueue 1.0 FoamyPrefsQueue.qml
+FoamyPrimarySelection 1.0 FoamyPrimarySelection.qml
 FoamySettingsError 1.0 FoamySettingsError.qml
 FoamySettingsHeader 1.0 FoamySettingsHeader.qml
 FoamySettingsPage 1.0 FoamySettingsPage.qml
 FoamySettingsSection 1.0 FoamySettingsSection.qml
 FoamySettingsState 1.0 FoamySettingsState.qml
 FoamyShadow 1.0 FoamyShadow.qml
+singleton FoamyShared 1.0 FoamyShared.qml
 singleton FoamyStyle 1.0 FoamyStyle.qml
 FoamyTextSettingField 1.0 FoamyTextSettingField.qml
 FoamyTitleAction 1.0 FoamyTitleAction.qml

@@ -1,4 +1,4 @@
-// foamy-kit 0.18.1 9f31282d1f5d8bb5b3dfc409f5b16358aa416f149cce2cdb1c68aa4368ad2b20 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.19.1 9f31282d1f5d8bb5b3dfc409f5b16358aa416f149cce2cdb1c68aa4368ad2b20 — do not edit; change foamy-kit and run sync
 import QtQuick
 import qs.Commons as Commons
 import qs.Ui

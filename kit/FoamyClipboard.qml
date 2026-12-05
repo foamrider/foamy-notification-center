@@ -1,13 +1,12 @@
-// foamy-kit 0.18.1 cbc26d6a043bec397561973249cfec1a2a1ce2b9d4ce634d5daa43851d0c029d — do not edit; change foamy-kit and run sync
+// foamy-kit 0.19.1 cd4e5fe7e245d7ce9fee7a4102debf16b9c016c0be15c20f6a445f083c3d65f4 — do not edit; change foamy-kit and run sync
 import QtQuick
 import Quickshell.Io
 
 // Reads the clipboard's text for a paste without letting Qt read it, for a
 // plugin that draws its own text input (SafeTextField does this inside).
-// Qt's own paste, and an editable TextInput or TextField even on every
-// clipboard change, read the whole offer on the UI thread with no byte cap
-// and no total deadline: a clipboard owner that keeps sending can fill the
-// shell's memory or hold its UI. clipboard.sh reads it in its own process
+// Native Qt paste can read the full text offer on the GUI thread. Before
+// qtdeclarative ef692a52e3, some Qt versions also did this on clipboard
+// changes when checking paste availability. clipboard.sh reads it in its own process
 // instead: at most 16 KiB of text without NUL, line breaks as spaces (or
 // kept as "\n" with `multiline: true`, for a multi-line editor), killed
 // with its producer at 2 s.

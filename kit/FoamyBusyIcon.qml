@@ -1,4 +1,4 @@
-// foamy-kit 0.18.1 f2640a519e199f6997700b2905bff3f2b62ff1e18ea9c5406381ba044a1a6036 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.19.1 f2640a519e199f6997700b2905bff3f2b62ff1e18ea9c5406381ba044a1a6036 — do not edit; change foamy-kit and run sync
 import QtQuick
 
 // Keep the loading glyph visible when reduced motion stops the animation.
