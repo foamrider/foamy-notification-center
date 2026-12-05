@@ -194,7 +194,7 @@ test("without Foamy's approval gate a click never asks Foamy to run a command",(
  const state=focusService();state.foamyApproves=false
  state.focusNotification({key:"100-1",app:"Vivaldi"})
  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
- assert.equal(state.invokingDefault,false)
+ assert.equal(state.rowAction.phase,"focusing")
  const picture=focusService();picture.foamyApproves=false
  picture.focusNotification({key:"100-1",app:"omarchy-action",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",fileAction:"edit-screenshot",execArgv:'["unsafe"]',revision:SHOWN})
  assert.deepEqual(Array.from(picture.focusProc.command),["timeout","--kill-after=1s","20s","bash","/plugin/bin/open-notification-image","edit-screenshot","100-1",SHOWN])
@@ -223,7 +223,7 @@ test("a click's reply from a replaced Foamy counts for nothing",()=>{
   state.focusProc.running=false;state.finishFocus(output?0:1,0,output)
   assert.deepEqual(Array.from(state.focusProc.command),asked,output+": no fallback ran")
   assert.equal(state.focusProc.running,false,output)
-  assert.equal(state.completed,0,output);assert.equal(state.focusError,"",output);assert.equal(state.focusEntry,null,output)
+  assert.equal(state.completed,0,output);assert.equal(state.focusError,"",output);assert.equal(state.rowAction,null,output)
   // The next click asks under the new generation and counts again.
   state.focusNotification({key:"100-1",app:"Vivaldi"})
   state.focusProc.running=false;state.finishFocus(0,0,"invoked")
@@ -237,17 +237,17 @@ test("a click Foamy holds for approval shows why, keeps the entry and opens noth
  state.focusProc.running=false;state.finishFocus(0,0,"approval")
  assert.equal(state.focusError,"")
  assert.deepEqual(Array.from(state.focusProc.command),asked,"no fallback ran")
- assert.equal(state.focusEntry,null);assert.equal(state.removed.length,0);assert.equal(state.completed,0)
+ assert.equal(state.rowAction,null);assert.equal(state.removed.length,0);assert.equal(state.completed,0)
  assert.equal(state.hintVisit,visit,"approval guidance belongs to the invoking panel visit")
 })
 test("focus failure and busy action retain history; focus-only skips the callback",()=>{
  const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi"},false)
- assert.equal(state.invokingDefault,false)
+ assert.equal(state.rowAction.phase,"focusing")
  state.focusProc.running=false;state.finishFocus(1,0,"")
  assert.equal(state.removed.length,0);assert.ok(state.focusError)
  state.focusNotification({key:"100-1",app:"Vivaldi"})
  state.focusProc.running=false;state.finishFocus(0,0,"busy")
- assert.equal(state.removed.length,0);assert.equal(state.focusEntry,null);assert.ok(state.focusError)
+ assert.equal(state.removed.length,0);assert.equal(state.rowAction,null);assert.ok(state.focusError)
 })
 test("invalid app identity cannot become a stock focus regex",()=>{
  const state=focusService();state.focusNotification({key:"100-1",app:".*"},false)
@@ -268,7 +268,7 @@ test("a failed launch retains the row and a subsequent focus can run",()=>{
  assert.equal(state.focusError,"Could not confirm whether the notification action ran.")
  state.focusNotification({key:"100-1",app:"Vivaldi"},false)
  state.focusProc.failStart()
- assert.match(state.focusError,/Could not focus the sending app/);assert.equal(state.focusEntry,null)
+ assert.match(state.focusError,/Could not focus the sending app/);assert.equal(state.rowAction,null)
  assert.equal(state.removed.length,0);assert.equal(state.completed,0)
  // A normal end (exited, then running -> false) finishes once.
  state.focusNotification({key:"100-1",app:"Vivaldi"},false)
@@ -276,10 +276,12 @@ test("a failed launch retains the row and a subsequent focus can run",()=>{
  assert.deepEqual(Array.from(state.removed),[]);assert.equal(state.completed,1);assert.equal(state.focusProc.launched,false)
 })
  test("no window silently retains history and clears stale focus feedback",()=>{
- const state=focusService();state.focusError="old error"
+ const state=focusService()
+ state.focusNotification({key:"100-1",app:"?"},false)
+ assert.ok(state.focusError)
  state.focusNotification({key:"100-1",app:"Background"},false)
  state.focusProc.running=false;state.finishFocus(3,0,"")
- assert.equal(state.focusError,"");assert.equal(state.focusEntry,null)
+ assert.equal(state.focusError,"");assert.equal(state.rowAction,null)
  assert.equal(state.removed.length,0);assert.equal(state.completed,0)
  })
  test("focus helper distinguishes absent windows from failed queries and focus, and a hung hyprctl is bounded by timeout",t=>{
@@ -313,7 +315,7 @@ test("a failed launch retains the row and a subsequent focus can run",()=>{
  const hung=spawnSync(cmd[0],cmd.slice(1),{env:{...process.env,PATH:temp+":"+process.env.PATH,HANG:"1"},encoding:"utf8",timeout:3000})
  assert.notEqual(hung.status,0)
  state.focusProc.running=false;state.finishFocus(hung.status||137,hung.signal?1:0,hung.stdout)
- assert.match(state.focusError,/Could not focus the sending app/);assert.equal(state.focusEntry,null)
+ assert.match(state.focusError,/Could not focus the sending app/);assert.equal(state.rowAction,null)
  })
 
 
@@ -361,9 +363,9 @@ test("screenshot cards and both buttons open the clicked revision without a peer
   if(index===1) {
    state.focusProc.running=false; state.finishFocus(0,0,"edit-preview")
    assert.match(state.focusError,/Showing the saved preview/)
-   assert.equal(state.screenshotTarget?.visit,visit,"the panel that started Edit can display the message")
-   assert.equal(state.screenshotTarget.key,row.key)
-   assert.equal(state.screenshotTarget.revision,SHOWN)
+   assert.equal(state.lastActionFeedback?.visit,visit,"the panel that started Edit can display the message")
+   assert.equal(state.lastActionFeedback.key,row.key)
+   assert.equal(state.lastActionFeedback.revision,SHOWN)
    assert.equal(state.completed,0); assert.equal(state.openedProc.running,false)
    state.pressAction({...row,preview:""},1)
    state.focusProc.running=false; state.finishFocus(4,0,"revision "+SHOWN)
@@ -441,7 +443,7 @@ test("a refused picture or nothing to open focuses the sending app without an er
   assert.equal(state.focusError,""); assert.equal(state.removed.length,0)
   // No window is the quiet "no window" result, not an image error.
   state.focusProc.running=false; state.finishFocus(3,0,"")
-  assert.equal(state.focusError,""); assert.equal(state.focusEntry,null); assert.equal(state.removed.length,0)
+  assert.equal(state.focusError,""); assert.equal(state.rowAction,null); assert.equal(state.removed.length,0)
  }
 })
 // After the opener opened nothing, the app focus that follows removes the
@@ -492,7 +494,7 @@ test("a click on a row that changed since it was shown opens and removes nothing
  state.focusProc.running=false; state.finishFocus(5,0,"")
  assert.deepEqual(Array.from(state.focusProc.command),opener,"no app focus ran")
  assert.equal(state.loads,1);assert.equal(state.removed.length,0);assert.equal(state.openedProc.running,false)
- assert.equal(state.completed,0);assert.equal(state.focusError,"");assert.equal(state.focusEntry,null);assert.equal(state.openingFile,false)
+ assert.equal(state.completed,0);assert.equal(state.focusError,"");assert.equal(state.rowAction,null)
 })
 
 // The queue of `opened` calls on Service.qml's own openedProc handlers, with
@@ -1250,4 +1252,37 @@ test('Omasnap screenshot vectors become a fixed intent and opener falls back in 
   const r=spawnSync('/usr/bin/bash',[helper,'edit-screenshot',`${stamp}-0`,shown],{env:{...process.env,HOME:f.temp,PATH:bin,MARKER:marker,NC_STORE:p.store},encoding:'utf8'})
   assert.equal(r.status,0,r.stderr);assert.equal(fs.readFileSync(marker,'utf8'),name);fs.unlinkSync(path.join(bin,name))
  }
+})
+
+// One Service serves every monitor's panel. Each action carries the panel
+// visit that started it: its success closes only that visit and its error
+// shows only there, while the archive change it earned happens either way.
+test("a delayed action result belongs to the visit that started it; the archive settles either way",()=>{
+ const first={},second={}
+ // A delayed default action Foamy runs: the success names the first visit.
+ const asked=focusService()
+ asked.focusNotification({key:"100-1",app:"Vivaldi",revision:SHOWN},true,"",first)
+ assert.equal(asked.rowAction.phase,"asking");assert.equal(asked.rowAction.visit,first)
+ asked.focusNotification({key:"100-2",app:"Vivaldi"},true,"",second)
+ assert.equal(asked.rowAction.visit,first,"a click from another panel waits for the running action")
+ asked.focusProc.running=false;asked.finishFocus(0,0,"invoked")
+ assert.deepEqual(asked.completedVisits,[first]);assert.equal(asked.rowAction,null)
+ // A delayed opener success: the opened row is removed and only the first visit closes.
+ const opened=focusService();opened.foamyApproves=false
+ opened.focusNotification({key:"100-1",app:"omarchy-action",preview:"file:///s/images/100-1-preview.png",fileAction:"view-image",revision:SHOWN},true,"",first)
+ assert.equal(opened.rowAction.phase,"opening")
+ opened.focusProc.running=false;opened.finishFocus(0,0,"original "+SHOWN)
+ assert.deepEqual(opened.completedVisits,[first])
+ assert.deepEqual(Array.from(opened.openedProc.command),["helper","opened","100-1",SHOWN],"the opened row is removed")
+ // A failure names the visit whose panel shows it.
+ const failed=focusService()
+ failed.focusNotification({key:"100-1",app:"Vivaldi"},false,"",first)
+ failed.focusProc.running=false;failed.finishFocus(1,0,"")
+ assert.match(failed.focusError,/Could not focus the sending app/);assert.equal(failed.lastActionFeedback.visit,first)
+ // A stale completion (the Foamy that was asked was replaced) closes nothing and says nothing.
+ const stale=focusService()
+ stale.focusNotification({key:"100-1",app:"Vivaldi"},true,"",first)
+ stale.peerGeneration++
+ stale.focusProc.running=false;stale.finishFocus(0,0,"invoked")
+ assert.deepEqual(stale.completedVisits,[]);assert.equal(stale.focusError,"");assert.equal(stale.rowAction,null)
 })

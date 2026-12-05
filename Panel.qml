@@ -362,11 +362,12 @@ Ui.Panel {
   // builds a bar per monitor, and a Process in here would be one watcher
   // per screen: unread and clear would stick to whichever copy you clicked.
   readonly property var store: Plugin.ServiceRegistry.instance
-  // A late screenshot result belongs to the panel visit that started it.
+  // A panel keeps its own message until this visit ends or its next action starts.
   property var actionVisit: ({})
-  readonly property var screenshotTarget: store && store.screenshotTarget && store.screenshotTarget.visit === actionVisit ? store.screenshotTarget : null
+  property var actionFeedback: null
 
   onStoreChanged: {
+    actionFeedback = null
     // Let dependent bindings and the row model finish initializing first.
     Qt.callLater(function () {
       root.pushSettings()
@@ -483,12 +484,20 @@ Ui.Panel {
   }
   Connections {
     target: root.store
+    function onLastActionFeedbackChanged() {
+      const feedback = root.store.lastActionFeedback
+      if (feedback && feedback.visit === root.actionVisit)
+        root.actionFeedback = feedback.message ? feedback : null
+    }
     function onActionApprovalPending(visit) {
       if (root.opened && !root.editingSettings && root.actionVisit === visit)
         approvalHint.restart()
     }
-    function onFocusCompleted() {
-      root.close()
+    // One Service serves every monitor's panel: only the visit that started
+    // the action closes, not another monitor's panel or a later visit.
+    function onFocusCompleted(visit) {
+      if (root.opened && root.actionVisit === visit)
+        root.close()
     }
   }
 
@@ -680,9 +689,10 @@ Ui.Panel {
   onOpenedChanged: {
     // Action feedback belongs to this panel visit, not the persistent archive.
     approvalHint.stop()
+    if (actionFeedback && !actionFeedback.key && store && store.lastActionFeedback === actionFeedback)
+      store.lastActionFeedback = null
+    actionFeedback = null
     actionVisit = ({})
-    if (store && !store.screenshotTarget)
-      store.focusError = ""
     if (!opened) {
       if (header)
         header.closeMenu()
@@ -1064,7 +1074,7 @@ Ui.Panel {
             x: FoamyStyle.padding
             width: parent.width - FoamyStyle.padding * 2
             textFormat: Text.PlainText
-            readonly property string errorText: keyCatcher.search.pasteError ? root.tr(keyCatcher.search.pasteError) : (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (!root.store.screenshotTarget && root.store.focusError) || root.store.loadError || root.store.removalError || root.store.seenError) : "") || root.persistenceWarning
+            readonly property string errorText: keyCatcher.search.pasteError ? root.tr(keyCatcher.search.pasteError) : (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (root.actionFeedback && !root.actionFeedback.key && root.actionFeedback.message) || root.store.loadError || root.store.removalError || root.store.seenError) : "") || root.persistenceWarning
             text: errorText || (approvalHint.running ? root.tr("Check Notifications for an approval prompt. It may be on another monitor.") : "")
             visible: text !== ""
             color: errorText ? FoamyPalette.onSurface(FoamyPalette.error) : FoamyPalette.mutedText
@@ -1226,7 +1236,7 @@ Ui.Panel {
                         root.pointerHovered(scenePosition)
                       }
                       actions: entry.fileAction === "screenshot-buttons" ? [root.tr("Open"), root.tr("Edit")] : root.store && root.store.liveActions[entry.key] ? root.store.liveActions[entry.key] : []
-                      actionError: root.screenshotTarget && root.screenshotTarget.key === entry.key && root.screenshotTarget.revision === (entry.revision || "") ? root.tr(root.store.focusError) : ""
+                      actionError: root.actionFeedback && root.actionFeedback.key === entry.key && root.actionFeedback.revision === (entry.revision || "") ? root.tr(root.actionFeedback.message) : ""
                       actionsEnabled: !!root.store && !root.store.pressingAction
                       onClicked: root.activate(entry)
                       onActionRequested: function (index) {

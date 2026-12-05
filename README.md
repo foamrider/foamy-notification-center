@@ -284,7 +284,11 @@ removes the entry. After **Allow once**, the panel stays open because the
 peer reports handled keys before launch and does not identify the originating
 click. An immediate `invoked` reply closes the panel. If an
 action request times out or returns an unknown reply, the panel stays open
-and explains that it could not confirm the outcome. The center asks Foamy to run a click or
+and explains that it could not confirm the outcome. A click or press belongs
+to the panel visit that made it: a late success closes only that visit, and
+a late error shows only there. A panel opened again since, or the panel on
+another monitor, stays as it is. The archive still changes when the result
+earns it, for example a row removed after its picture opened. The center asks Foamy to run a click or
 a button only when Foamy's latest `storeInfo` answer has `"commandApproval":
 true`, and only through `invokeDefaultWithApproval` and
 `invokeCenterActionWithApproval`, which only a Foamy with the prompt has. While
@@ -543,6 +547,7 @@ python3 tests/settings-number.py
 python3 tests/settings-approvals.py
 python3 tests/images-ui.py
 python3 tests/panel-ui.py
+python3 tests/action-visits.py
 python3 tests/rtl-rows.py
 python3 tests/scrolling.py
 python3 tests/stock-runtime.py

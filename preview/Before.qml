@@ -85,7 +85,7 @@ Item {
     signal entriesReset
     signal browserIconsUpdated
     signal peerPreferencesChanged
-    signal focusCompleted
+    signal focusCompleted(var visit)
     // "search": the store's answer to "Ada", the two Signal messages.
     property var entries: preview.previewState === "empty-menu" ? [] : preview.previewState === "search" ? preview.sample.slice(0, 2) : preview.sample
     property int unread: preview.previewState === "empty-menu" ? 0 : 2
@@ -101,6 +101,7 @@ Item {
     property bool snoozeBusy: false
     property string snoozeError: ""
     property string focusError: ""
+    property var focusErrorVisit: null
     property string seenError: ""
     property string removalError: ""
     property double lastSeen: preview.now - 120000

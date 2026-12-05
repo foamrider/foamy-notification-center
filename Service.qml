@@ -154,7 +154,8 @@ Item {
     approvalsLoading = false
     approvalsAgain = false
     // A press waiting for the old Foamy's answer: the new one may take a press.
-    pressingAction = false
+    if (rowAction !== null && rowAction.phase === "pressing")
+      rowAction = null
   }
 
   function resolveSource() {
@@ -335,29 +336,79 @@ Item {
     })
   }
 
-  property bool pressingAction: false
+  // The one row action in flight, or null. Each click or button press makes
+  // a new record, and every answer checks that the record is still the
+  // current one, so an answer for an action that ended or was dropped
+  // changes nothing:
+  //   phase       "pressing": a live button waits for Foamy's answer
+  //               "asking": invokeDefaultWithApproval runs in focusProc
+  //               "opening": the fixed image opener runs in focusProc
+  //               "focusing": the app focus helper runs in focusProc
+  //   visit       the panel visit that started it: only that visit closes
+  //               on success or shows the action's feedback
+  //   generation  peerGeneration when it started: a reply from a Foamy that
+  //               was replaced since counts for nothing
+  //   entry       the row clicked
+  //   revision    the row version a success may dismiss ("" for none)
+  //   intent      the picture intent ("view-image", "edit-screenshot") or ""
+  // Archive changes (removeOpened, load) follow the action's own result,
+  // whichever visit is open by then.
+  property var rowAction: null
+  readonly property bool pressingAction: rowAction !== null && rowAction.phase === "pressing"
+  // IPC reports the latest action. Each panel retains the feedback for its own visit.
+  property var lastActionFeedback: null
+  readonly property string focusError: lastActionFeedback ? lastActionFeedback.message : ""
+  signal actionApprovalPending(var visit)
+  // The action that `visit` started succeeded: that visit closes.
+  signal focusCompleted(var visit)
+
+  function startRowAction(phase, row, visit, intent) {
+    rowAction = {
+      phase: phase,
+      visit: visit || null,
+      generation: peerGeneration,
+      entry: row,
+      revision: typeof row.revision === "string" && /^[0-9a-f]{64}$/.test(row.revision) ? row.revision : "",
+      intent: intent || ""
+    }
+    lastActionFeedback = {
+      visit: rowAction.visit,
+      message: ""
+    }
+  }
+  // A new object, so bindings on rowAction see the change.
+  function advanceRowAction(changes) {
+    rowAction = Object.assign({}, rowAction, changes)
+  }
+  function actionFailed(operation, message) {
+    lastActionFeedback = {
+      visit: operation.visit,
+      message: message,
+      key: operation.intent ? operation.entry.key : "",
+      revision: operation.revision
+    }
+  }
+
   function pressAction(row, index, visit) {
     if (row && row.fileAction === "screenshot-buttons") {
-      if (!pressingAction && (index === 0 || index === 1))
+      if (index === 0 || index === 1)
         focusNotification(row, true, index === 1 ? "edit-screenshot" : "view-image", visit)
       return
     }
     // liveActions holds buttons only while foamyApproves: distrustPeer and
     // refreshLiveActions empty it otherwise, so a listed button is the gate.
-    if (pressingAction || focusProc.running || !row || !/^[0-9]+-[0-9]+$/.test(String(row.key)) || !(index >= 0 && index < (liveActions[row.key] || []).length))
+    if (rowAction !== null || !row || !/^[0-9]+-[0-9]+$/.test(String(row.key)) || !(index >= 0 && index < (liveActions[row.key] || []).length))
       return
-    focusError = ""
-    screenshotTarget = null
-    pressingAction = true
-    var generation = peerGeneration
+    startRowAction("pressing", row, visit, "")
+    var operation = rowAction
     peer.call("foamy.notifications", "invokeCenterActionWithApproval", [String(row.key), String(index)], function (ok, output) {
-      // Whatever the replaced Foamy did with it, it says nothing here, and
-      // a press made since (distrustPeer let it go) stays pressing.
-      if (generation !== root.peerGeneration)
+      // distrustPeer dropped this press: whatever the replaced Foamy did
+      // with it says nothing here, and a press made since stays pressing.
+      if (root.rowAction !== operation)
         return
-      root.pressingAction = false
+      root.rowAction = null
       var result = ok ? String(output || "").trim() : ""
-      root.finishLiveAction(result, visit)
+      root.finishLiveAction(result, operation)
       if (result === "busy" || result === "unavailable" || result === "invalid")
         root.refreshLiveActions()
     })
@@ -365,35 +416,20 @@ Item {
 
   // Only an immediate invocation closes the panel. A later handled(keys)
   // updates history; Foamy sends no result to the center when a user cancels.
-  function finishLiveAction(result, visit) {
+  function finishLiveAction(result, operation) {
     if (result === "invoked")
-      root.focusCompleted()
+      root.focusCompleted(operation.visit)
     else if (result === "checking" || result === "approval")
-      root.actionApprovalPending(visit)
+      root.actionApprovalPending(operation.visit)
     else if (result === "busy")
-      focusError = "This notification is already being opened. Try again."
+      actionFailed(operation, "This notification is already being opened. Try again.")
     else if (result === "unavailable")
-      focusError = "This action is no longer available."
+      actionFailed(operation, "This action is no longer available.")
     else if (result === "invalid")
-      focusError = "The notification action request was invalid."
+      actionFailed(operation, "The notification action request was invalid.")
     else
-      focusError = "Could not confirm whether the notification action ran."
+      actionFailed(operation, "Could not confirm whether the notification action ran.")
   }
-
-  property string focusError: ""
-  property var screenshotTarget: null
-  property var focusEntry: null
-  property bool invokingDefault: false
-  // The peerGeneration a click asked Foamy under: a reply from a Foamy that
-  // was replaced since counts for nothing.
-  property int focusGeneration: 0
-  property string pictureIntent: ""
-  property bool openingFile: false
-  // A successful focus may dismiss only the version the user clicked.
-  property string focusRevision: ""
-  signal actionApprovalPending(var visit)
-  property var focusVisit: null
-  signal focusCompleted
 
   function runFocusCommand(argv, deadline) {
     focusProc.command = ["timeout", "--kill-after=1s", deadline || "5s"].concat(argv)
@@ -402,75 +438,73 @@ Item {
   }
 
   function focusNotification(row, useDefault, intent, visit) {
-    if (pressingAction || focusProc.running || !row || !/^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$/.test(String(row.key)))
+    if (rowAction !== null || !row || !/^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$/.test(String(row.key)))
       return
-    focusError = ""
-    screenshotTarget = null
-    focusEntry = row
-    openingFile = false
-    focusRevision = typeof row.revision === "string" && /^[0-9a-f]{64}$/.test(row.revision) ? row.revision : ""
     if (useDefault === false) {
+      startRowAction("focusing", row, visit, "")
       focusSendingApp()
       return
     }
     // Fixed image actions, including Omasnap's live buttons, must open the
     // snapshot of this revision. A live peer would execute the sender's argv.
     if (row.fileAction === "screenshot-buttons" || row.fileAction === "edit-screenshot") {
-      screenshotTarget = {
-        key: row.key,
-        revision: focusRevision,
-        visit: visit
-      }
-      focusWithoutAction(intent || (row.fileAction === "edit-screenshot" ? "edit-screenshot" : "view-image"))
+      startRowAction("opening", row, visit, intent || (row.fileAction === "edit-screenshot" ? "edit-screenshot" : "view-image"))
+      focusWithoutAction()
       return
     }
     // Rows imported from stock have no Foamy action identity.
     if (!foamyApproves || String(row.key).startsWith("stock-") || row.fileAction === "view-image") {
+      startRowAction("opening", row, visit, "")
       focusWithoutAction()
       return
     }
-    invokingDefault = true
-    focusVisit = visit
-    focusGeneration = peerGeneration
+    startRowAction("asking", row, visit, "")
     // Probe the running daemon, not an installed plugin that may be disabled.
     runFocusCommand(["omarchy-shell", "foamy.notifications", "invokeDefaultWithApproval", String(row.key)])
   }
 
   // Without a live action: an accepted archived picture opens with the fixed
   // opener; anything else focuses the sending app.
-  function focusWithoutAction(intent) {
-    var command = Model.fileCommand(focusEntry, intent)
+  function focusWithoutAction() {
+    var operation = rowAction
+    var command = Model.fileCommand(operation.entry, operation.intent)
     if (command) {
-      invokingDefault = false
-      openingFile = true
-      pictureIntent = intent || ""
+      advanceRowAction({
+        phase: "opening"
+      })
       runFocusCommand(["bash", root.pluginDir + "/bin/open-notification-image"].concat(command), "20s")
-    } else if (intent) {
-      focusError = intent === "edit-screenshot" ? "Could not edit the screenshot. No saved preview is available." : "Couldn’t open this screenshot. The original and saved preview are unavailable."
-      focusEntry = null
+    } else if (operation.intent) {
+      rowAction = null
+      actionFailed(operation, operation.intent === "edit-screenshot" ? "Could not edit the screenshot. No saved preview is available." : "Couldn’t open this screenshot. The original and saved preview are unavailable.")
     } else
       focusSendingApp()
   }
 
   function focusSendingApp() {
-    invokingDefault = false
+    advanceRowAction({
+      phase: "focusing"
+    })
+    var operation = rowAction
+    var app = operation.entry.app
     // The stock helper treats names as regexes; allow only literal app names.
-    if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(focusEntry.app)) {
-      focusError = "Could not identify the sending app."
-      focusEntry = null
+    if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(app)) {
+      rowAction = null
+      actionFailed(operation, "Could not identify the sending app.")
       return
     }
     var directory = root.omarchyPath || Quickshell.env("OMARCHY_PATH")
-    runFocusCommand(["bash", root.pluginDir + "/bin/focus-notification-app", directory, focusEntry.app.replace(/\./g, "\\.")])
+    runFocusCommand(["bash", root.pluginDir + "/bin/focus-notification-app", directory, app.replace(/\./g, "\\.")])
   }
 
+  // Ends the focusProc phase of rowAction (the only record that runs focusProc).
   function finishFocus(exitCode, exitStatus, output) {
-    var succeeded = exitCode === 0 && exitStatus === 0
-    if (invokingDefault) {
+    const operation = rowAction
+    const succeeded = exitCode === 0 && exitStatus === 0
+    if (operation.phase === "asking") {
       // Whatever the replaced Foamy did with the click, it says nothing here:
       // no closing, no guidance, no fallback.
-      if (focusGeneration !== peerGeneration) {
-        focusEntry = null
+      if (operation.generation !== peerGeneration) {
+        rowAction = null
         return
       }
       const result = succeeded ? String(output || "").trim() : ""
@@ -480,46 +514,44 @@ Item {
         focusWithoutAction()
         return
       }
-      focusEntry = null
-      finishLiveAction(result, focusVisit)
+      rowAction = null
+      finishLiveAction(result, operation)
       return
     }
-    if (openingFile && exitStatus === 0 && (exitCode === 6 || exitCode === 7)) {
-      focusError = exitCode === 7 ? "Center cannot verify the cached image because file leases are unavailable. If you still have the original, open it from its folder." : "The image cache is full. Close an editor or wait a minute, then try again."
-      openingFile = false
-      focusEntry = null
+    const opening = operation.phase === "opening"
+    if (opening && exitStatus === 0 && (exitCode === 6 || exitCode === 7)) {
+      rowAction = null
+      actionFailed(operation, exitCode === 7 ? "Center cannot verify the cached image because file leases are unavailable. If you still have the original, open it from its folder." : "The image cache is full. Close an editor or wait a minute, then try again.")
       return
     }
-    if (openingFile && exitStatus === 0 && exitCode === 5) {
+    if (opening && exitStatus === 0 && exitCode === 5) {
       // The row changed since the panel showed it: nothing opens and nothing
       // is removed; the panel reloads to show the present row.
-      openingFile = false
-      focusEntry = null
+      rowAction = null
       root.load()
       return
     }
-    if (openingFile && exitStatus === 0 && (exitCode === 2 || exitCode === 4)) {
-      if (pictureIntent) {
-        focusError = pictureIntent === "edit-screenshot" ? "Could not edit the screenshot. No saved preview is available." : "Couldn’t open this screenshot. The original and saved preview are unavailable."
-        focusEntry = null
-        openingFile = false
+    if (opening && exitStatus === 0 && (exitCode === 2 || exitCode === 4)) {
+      if (operation.intent) {
+        rowAction = null
+        actionFailed(operation, operation.intent === "edit-screenshot" ? "Could not edit the screenshot. No saved preview is available." : "Couldn’t open this screenshot. The original and saved preview are unavailable.")
         return
       }
       // The opener refused the copy, or it is gone: focus the app as for a
       // notification without a picture, keeping the row version the opener
       // answered for ("revision REVISION").
       const named = /^revision ([0-9a-f]{64})$/.exec(String(output || "").trim())
-      focusRevision = named ? named[1] : ""
-      openingFile = false
+      advanceRowAction({
+        revision: named ? named[1] : ""
+      })
       focusSendingApp()
       return
     }
+    rowAction = null
     if (succeeded) {
       const result = String(output || "").trim()
-      if (openingFile && (result === "full-size-preview" || (pictureIntent === "edit-screenshot" && result === "edit-preview"))) {
-        focusError = result === "full-size-preview" ? "Could not prepare the full-size screenshot. Showing the saved preview." : "Couldn’t edit the original. Showing the saved preview."
-        openingFile = false
-        focusEntry = null
+      if (opening && (result === "full-size-preview" || (operation.intent === "edit-screenshot" && result === "edit-preview"))) {
+        actionFailed(operation, result === "full-size-preview" ? "Could not prepare the full-size screenshot. Showing the saved preview." : "Couldn’t edit the original. Showing the saved preview.")
         return
       }
       // A row leaves history after the opener only while it is still the
@@ -527,21 +559,18 @@ Item {
       // the app focus). A row whose copy the viewer is opening ("copy"), or
       // whose version is unknown, stays: removing it deletes the copy or
       // could delete a newer notification with the same key.
-      const opened = /^original ([0-9a-f]{64})$/.exec(String(output || "").trim())
-      if (openingFile) {
+      const opened = /^original ([0-9a-f]{64})$/.exec(result)
+      if (opening) {
         if (opened)
-          removeOpened(focusEntry.key, opened[1])
-      } else if (focusRevision)
-        removeOpened(focusEntry.key, focusRevision)
-      root.focusCompleted()
-    } else if (!openingFile && exitCode === 3 && exitStatus === 0) {
-      // Background senders often have no window; retain history without an error.
-      focusError = ""
-    } else {
-      focusError = openingFile ? "Could not open the image. Check that the file and its app are available, then try again." : "Could not focus the sending app. Open the app and try again."
-      console.warn(openingFile ? "Notification image opening failed:" : "Notification focus failed:", exitCode, exitStatus)
+          removeOpened(operation.entry.key, opened[1])
+      } else if (operation.revision)
+        removeOpened(operation.entry.key, operation.revision)
+      root.focusCompleted(operation.visit)
+    } else if (opening || exitCode !== 3 || exitStatus !== 0) {
+      // Focus exit 3 means the sender has no window. Keep its row without an error.
+      actionFailed(operation, opening ? "Could not open the image. Check that the file and its app are available, then try again." : "Could not focus the sending app. Open the app and try again.")
+      console.warn(opening ? "Notification image opening failed:" : "Notification focus failed:", exitCode, exitStatus)
     }
-    focusEntry = null
   }
 
   // `opened KEY REVISION` removes the row under the store lock only while it

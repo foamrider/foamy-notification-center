@@ -62,21 +62,31 @@ function processFixture(source, id, root, props) {
   return proc
 }
 
+// A `readonly property TYPE NAME: EXPRESSION` binding from `source`, read
+// live on `state` as QML re-evaluates it.
+function readonlyBinding(source, name, state) {
+  const line = new RegExp(`^  readonly property \\w+ ${name}: (.+)$`, "m").exec(source)
+  if (!line) throw new Error(`no readonly binding ${name}`)
+  Object.defineProperty(state, name, {get: () => vm.runInContext(line[1], state)})
+}
+
 // Service.qml's click flow (focusNotification through finishFocus) on a
 // plain focusProc: the test sets `running` to false and calls finishFocus.
 function focusService() {
   const source = fs.readFileSync(path.resolve(__dirname, "../Service.qml"), "utf8")
   // foamyApproves: the source is a Foamy that runs commands only after its own approval prompt.
-  const state = vm.createContext({foamyApproves: true, peerGeneration: 0, focusGeneration: 0, focusProc: {running: false}, focusEntry: null, focusError: "", invokingDefault: false,
-    openingFile: false, pictureIntent: "", pressingAction: false, Model: loadJs("Model.js"), pluginDir: "/plugin", omarchyPath: "/omarchy", removed: [], completed: 0, console,
-    remove(key) { state.removed.push(key) }, focusCompleted() { state.completed++ }, actionApprovalPending(visit) { state.hintVisit = visit },
+  const state = vm.createContext({foamyApproves: true, peerGeneration: 0, focusProc: {running: false}, rowAction: null, lastActionFeedback: null,
+    Model: loadJs("Model.js"), pluginDir: "/plugin", omarchyPath: "/omarchy", removed: [], completed: 0, completedVisits: [], console,
+    remove(key) { state.removed.push(key) }, focusCompleted(visit) { state.completed++; state.completedVisits.push(visit) }, actionApprovalPending(visit) { state.hintVisit = visit },
     // The removal after the opener: `opened` runs on openedProc, and a
     // confirmed removal is recorded in `removed` too.
-    loads: 0, load() { state.loads++ }, focusRevision: "", activeRemovalKeys: [], pendingRemovalKeys: [], openedQueue: [], openedProc: {running: false, key: ""}, helperUnavailable: false, removalError: "",
+    loads: 0, load() { state.loads++ }, activeRemovalKeys: [], pendingRemovalKeys: [], openedQueue: [], openedProc: {running: false, key: ""}, helperUnavailable: false, removalError: "",
     FoamyNative: loadJs("kit/FoamyNative.js"), storeUnavailable() { return false }, removedByHelper(key) { state.removed.push(key) },
     storeCommand(args) { return ["helper"].concat(args) }})
   state.root = state
-  for (const name of ["pressAction", "finishLiveAction", "runFocusCommand", "focusNotification", "focusWithoutAction", "focusSendingApp", "finishFocus",
+  readonlyBinding(source, "pressingAction", state)
+  readonlyBinding(source, "focusError", state)
+  for (const name of ["startRowAction", "advanceRowAction", "actionFailed", "pressAction", "finishLiveAction", "runFocusCommand", "focusNotification", "focusWithoutAction", "focusSendingApp", "finishFocus",
     "removeOpened", "startOpened", "finishOpened"]) {
     const start = source.indexOf(`  function ${name}(`)
     vm.runInContext(source.slice(start, source.indexOf("\n  }", start) + 4), state)
@@ -84,4 +94,4 @@ function focusService() {
   return state
 }
 
-module.exports = {block, focusService, handler, loadJs, processFixture}
+module.exports = {block, focusService, handler, loadJs, processFixture, readonlyBinding}
