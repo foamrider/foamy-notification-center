@@ -346,7 +346,7 @@ test('ingest records the digest of an accepted original; a click opens it only w
     const state = focusService();
     state.pluginDir = plugin;
     state.focusNotification(row);
-    if (state.invokingDefault) {
+    if (state.rowAction?.phase === 'asking') {
       state.focusProc.running = false;
       state.finishFocus(0, 0, 'unavailable');
     }
