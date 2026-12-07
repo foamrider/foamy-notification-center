@@ -87,7 +87,6 @@ Item {
     signal entriesReset
     signal browserIconsUpdated
     signal peerPreferencesChanged
-    signal actionApprovalPending(var visit)
     signal focusCompleted(var visit)
     // "search": the store's answer to "Ada", the two Signal messages.
     property var entries: preview.previewState === "empty-menu" ? [] : preview.previewState === "search" ? preview.sample.slice(0, 2) : preview.sample

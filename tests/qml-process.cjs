@@ -74,10 +74,9 @@ function readonlyBinding(source, name, state) {
 // plain focusProc: the test sets `running` to false and calls finishFocus.
 function focusService() {
   const source = fs.readFileSync(path.resolve(__dirname, "../Service.qml"), "utf8")
-  // foamyApproves: the source is a Foamy that runs commands only after its own approval prompt.
-  const state = vm.createContext({foamyApproves: true, peerGeneration: 0, focusProc: {running: false}, rowAction: null, lastActionFeedback: null,
+  const state = vm.createContext({sourceKind: "foamy", peerGeneration: 0, focusProc: {running: false}, rowAction: null, lastActionFeedback: null,
     Model: loadJs("Model.js"), pluginDir: "/plugin", omarchyPath: "/omarchy", removed: [], completed: 0, completedVisits: [], console,
-    remove(key) { state.removed.push(key) }, focusCompleted(visit) { state.completed++; state.completedVisits.push(visit) }, actionApprovalPending(visit) { state.hintVisit = visit },
+    remove(key) { state.removed.push(key) }, focusCompleted(visit) { state.completed++; state.completedVisits.push(visit) },
     // The removal after the opener: `opened` runs on openedProc, and a
     // confirmed removal is recorded in `removed` too.
     loads: 0, load() { state.loads++ }, activeRemovalKeys: [], pendingRemovalKeys: [], openedQueue: [], openedProc: {running: false, key: ""}, helperUnavailable: false, removalError: "",

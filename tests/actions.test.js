@@ -16,7 +16,7 @@ const activate = panel.slice(start, panel.indexOf("\n  }", start) + 4)
 
 function view(mode = "Auto") {
   const state = vm.createContext({
-    clickAction: mode, approvalHint: {stop() {}}, Model, store: { focusNotification(row, useDefault) { state.delegated.push([row, useDefault]) } }, omarchyPath: "/omarchy",
+    clickAction: mode, Model, store: { focusNotification(row, useDefault) { state.delegated.push([row, useDefault]) } }, omarchyPath: "/omarchy",
     actions: [], images: [], delegated: [], removed: [], closed: 0,
     Util: { execArgv(argv) { state.actions.push(argv) } },
     Quickshell: { execDetached(argv) { state.images.push(argv) } },
@@ -158,7 +158,7 @@ test("a confirmed unavailable default focuses the app, and an invoked default co
   const row = { key: "100-1", app: "Vivaldi", revision: SHOWN }
   const state = focusService()
   state.focusNotification(row)
-  assert.deepEqual(Array.from(state.focusProc.command), ["timeout", "--kill-after=1s", "5s", "omarchy-shell", "foamy.notifications", "invokeDefaultWithApproval", row.key])
+  assert.deepEqual(Array.from(state.focusProc.command), ["timeout", "--kill-after=1s", "5s", "omarchy-shell", "foamy.notifications", "invokeDefault", row.key])
   state.focusProc.running = false
   state.finishFocus(0, 0, "unavailable")
   assert.deepEqual(Array.from(state.focusProc.command), ["timeout", "--kill-after=1s", "5s", "bash", "/plugin/bin/focus-notification-app", "/omarchy", row.app])
@@ -188,14 +188,12 @@ test("an inconclusive default never starts the picture or app fallback", () => {
     }
   }
 })
-// Foamy runs a sender's command only after its own approval prompt
-// (storeInfo.commandApproval); only such a Foamy is asked to run a click.
-test("without Foamy's approval gate a click never asks Foamy to run a command",()=>{
- const state=focusService();state.foamyApproves=false
+test("without a live Foamy source a click focuses the app, while a fixed picture action stays fixed",()=>{
+ const state=focusService();state.sourceKind="stock"
  state.focusNotification({key:"100-1",app:"Vivaldi"})
  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
  assert.equal(state.rowAction.phase,"focusing")
- const picture=focusService();picture.foamyApproves=false
+ const picture=focusService();picture.sourceKind="stock"
  picture.focusNotification({key:"100-1",app:"omarchy-action",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",fileAction:"edit-screenshot",execArgv:'["unsafe"]',revision:SHOWN})
  assert.deepEqual(Array.from(picture.focusProc.command),["timeout","--kill-after=1s","20s","bash","/plugin/bin/open-notification-image","edit-screenshot","100-1",SHOWN])
 })
@@ -204,19 +202,10 @@ test("a stock archive row still focuses its app after switching to Foamy", () =>
   state.focusNotification({ key: "stock-abc", app: "Vivaldi", revision: SHOWN })
   assert.deepEqual(Array.from(state.focusProc.command).slice(3), ["bash", "/plugin/bin/focus-notification-app", "/omarchy", "Vivaldi"])
 })
-test("a click Foamy is checking keeps the panel open and opens nothing else",()=>{
- const visit = {}
- const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"},true,"",visit)
- const asked=Array.from(state.focusProc.command)
- state.focusProc.running=false;state.finishFocus(0,0,"checking")
- assert.deepEqual(Array.from(state.focusProc.command),asked,"no fallback ran")
- assert.equal(state.completed,0);assert.equal(state.focusError,"");assert.equal(state.removed.length,0)
- assert.equal(state.hintVisit,visit,"approval guidance belongs to the invoking panel visit")
-})
 // A reply from a Foamy that was replaced while the click ran (distrustPeer
 // counted a new peerGeneration) closes nothing, says nothing, falls back to nothing.
 test("a click's reply from a replaced Foamy counts for nothing",()=>{
- for(const output of ["invoked","checking","approval","busy","unavailable",""]) {
+ for(const output of ["invoked","busy","unavailable",""]) {
   const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"})
   const asked=Array.from(state.focusProc.command)
   state.peerGeneration++
@@ -229,16 +218,6 @@ test("a click's reply from a replaced Foamy counts for nothing",()=>{
   state.focusProc.running=false;state.finishFocus(0,0,"invoked")
   assert.equal(state.completed,1,output)
  }
-})
-test("a click Foamy holds for approval shows why, keeps the entry and opens nothing else",()=>{
- const visit = {}
- const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"},true,"",visit)
- const asked=Array.from(state.focusProc.command)
- state.focusProc.running=false;state.finishFocus(0,0,"approval")
- assert.equal(state.focusError,"")
- assert.deepEqual(Array.from(state.focusProc.command),asked,"no fallback ran")
- assert.equal(state.rowAction,null);assert.equal(state.removed.length,0);assert.equal(state.completed,0)
- assert.equal(state.hintVisit,visit,"approval guidance belongs to the invoking panel visit")
 })
 test("focus failure and busy action retain history; focus-only skips the callback",()=>{
  const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi"},false)
@@ -261,7 +240,7 @@ test("a failed launch retains the row and a subsequent focus can run",()=>{
  const state=focusService()
  state.focusProc=processFixture(serviceSource,"focusProc",state,{focusOutput:{text:""}})
  state.focusNotification({key:"100-1",app:"Vivaldi"})
- assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefaultWithApproval","100-1"])
+ assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefault","100-1"])
  // With no exited() the failed launch still settles and never starts a fallback.
  state.focusProc.failStart()
  assert.equal(state.focusProc.launched,false)
@@ -1268,7 +1247,7 @@ test("a delayed action result belongs to the visit that started it; the archive 
  asked.focusProc.running=false;asked.finishFocus(0,0,"invoked")
  assert.deepEqual(asked.completedVisits,[first]);assert.equal(asked.rowAction,null)
  // A delayed opener success: the opened row is removed and only the first visit closes.
- const opened=focusService();opened.foamyApproves=false
+ const opened=focusService();opened.sourceKind="stock"
  opened.focusNotification({key:"100-1",app:"omarchy-action",preview:"file:///s/images/100-1-preview.png",fileAction:"view-image",revision:SHOWN},true,"",first)
  assert.equal(opened.rowAction.phase,"opening")
  opened.focusProc.running=false;opened.finishFocus(0,0,"original "+SHOWN)

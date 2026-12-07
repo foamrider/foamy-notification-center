@@ -150,17 +150,12 @@ Ui.Panel {
     if (header)
       header.closeMenu()
     endSearch()
-    approvalHint.stop()
     editingSettings = true
     prefs.error = ""
     prefs.lastFailed = null
     peerSaveError = ""
     peerLastFailed = null
     reloadPopupPreferences()
-    if (store) {
-      store.approvalsError = ""
-      store.refreshApprovedCommands()
-    }
     if (settingsPane)
       settingsPane.resetScroll()
     Qt.callLater(function () {
@@ -476,22 +471,12 @@ Ui.Panel {
     })
   }
 
-  // The peer cannot report a cancellation. Give a short hint only to the
-  // panel visit that asked, without leaving an approval state behind.
-  Timer {
-    id: approvalHint
-    interval: 6000
-  }
   Connections {
     target: root.store
     function onLastActionFeedbackChanged() {
       const feedback = root.store.lastActionFeedback
       if (feedback && feedback.visit === root.actionVisit)
         root.actionFeedback = feedback.message ? feedback : null
-    }
-    function onActionApprovalPending(visit) {
-      if (root.opened && !root.editingSettings && root.actionVisit === visit)
-        approvalHint.restart()
     }
     // One Service serves every monitor's panel: only the visit that started
     // the action closes, not another monitor's panel or a later visit.
@@ -665,14 +650,12 @@ Ui.Panel {
   function activate(row) {
     if (!row || clickAction === "Nothing")
       return
-    approvalHint.stop()
     if (store)
       store.focusNotification(row, clickAction === "Auto", "", root.actionVisit)
   }
 
   // A button Foamy Notifications can still press (number keys on the cursor's row).
   function pressAction(row, index) {
-    approvalHint.stop()
     if (store)
       store.pressAction(row, index, root.actionVisit)
   }
@@ -688,7 +671,6 @@ Ui.Panel {
 
   onOpenedChanged: {
     // Action feedback belongs to this panel visit, not the persistent archive.
-    approvalHint.stop()
     if (actionFeedback && !actionFeedback.key && store && store.lastActionFeedback === actionFeedback)
       store.lastActionFeedback = null
     actionFeedback = null
@@ -1075,13 +1057,13 @@ Ui.Panel {
             width: parent.width - FoamyStyle.padding * 2
             textFormat: Text.PlainText
             readonly property string errorText: keyCatcher.search.pasteError ? root.tr(keyCatcher.search.pasteError) : (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (root.actionFeedback && !root.actionFeedback.key && root.actionFeedback.message) || root.store.loadError || root.store.removalError || root.store.seenError) : "") || root.persistenceWarning
-            text: errorText || (approvalHint.running ? root.tr("Check Notifications for an approval prompt. It may be on another monitor.") : "")
+            text: errorText
             visible: text !== ""
-            color: errorText ? FoamyPalette.onSurface(FoamyPalette.error) : FoamyPalette.mutedText
+            color: FoamyPalette.onSurface(FoamyPalette.error)
             font.family: root.fontFamily
             font.pixelSize: FoamyStyle.font.bodySmall
             wrapMode: Text.WordWrap
-            Accessible.role: errorText ? Accessible.AlertMessage : Accessible.StaticText
+            Accessible.role: Accessible.AlertMessage
           }
 
           // ------------------------------------------------------ list
@@ -1291,15 +1273,6 @@ Ui.Panel {
             popupInstalled: root.popupPluginInstalled
             popupAvailable: root.popupPluginInstalled && root.popupSettingsAvailable
             loading: root.popupSettingsLoading
-            approvalsAvailable: !!root.store && root.store.foamyApproves
-            approvals: root.store ? root.store.approvedCommands : ({
-                state: "loading",
-                commands: []
-              })
-            approvalsError: root.store ? root.store.approvalsError : ""
-            onRemoveApproval: function (argv) {
-              root.store.removeApprovedCommand(argv)
-            }
             page: settingsPane
             onSave: function (scope, key, value) {
               root.savePreference(scope, key, value)

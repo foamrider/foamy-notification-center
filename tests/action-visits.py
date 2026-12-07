@@ -1,8 +1,8 @@
 """A row action belongs to the panel visit that started it. Omarchy builds a
 bar, and so a panel, per monitor, and all of them share one Service. Loads
 the real Service and two real Panels (two monitors) offscreen, with a model
-of Foamy Notifications that approves commands and answers each action only
-when the test opens its gate:
+of Foamy Notifications that answers each action only when the test opens its
+gate:
 
 - a delayed live button success and a delayed default action success close
   only the visit that started them: not the same panel opened again and not
@@ -54,19 +54,18 @@ ShellRoot {
     id: registry
     property var installedPlugins: ({"foamy.notifications": {id: "foamy.notifications"}})
   }
-  // Foamy Notifications with its approval gate (Service.qml resolveSource).
+  // Foamy Notifications (Service.qml resolveSource).
   // A plain IpcHandler: the center reaches it through omarchy-shell, whose
   // test double holds each action until the test opens its gate.
   IpcHandler {
     target: "foamy.notifications"
     function storeInfo(): string {
       var path = Quickshell.env("HOME") + "/.local/state/omarchy/notifications/"
-      return JSON.stringify({layout: "foamy-files", version: 2, ready: true, commandApproval: true, state: path + "state.json",
+      return JSON.stringify({layout: "foamy-files", version: 2, ready: true, state: path + "state.json",
                              popups: path + "popups", history: path + "history", handled: path + "handled"})
     }
     function ping(): string { return "ok" }
     function preferences(): string { return "" }
-    function approvedCommands(): string { return JSON.stringify({state: "ready", error: "", commands: []}) }
     function centerActions(): string {
       var actions = {}
       store.entries.forEach(function(entry) {
@@ -75,11 +74,11 @@ ShellRoot {
       })
       return JSON.stringify(actions)
     }
-    function invokeCenterActionWithApproval(key: string, index: string): string {
+    function invokeCenterAction(key: string, index: string): string {
       root.presses = root.presses.concat([key + "/" + index])
       return root.pressReply
     }
-    function invokeDefaultWithApproval(key: string): string {
+    function invokeDefault(key: string): string {
       root.defaults = root.defaults.concat([key])
       return root.defaultReply
     }
@@ -196,7 +195,7 @@ ShellRoot {
         return rows[0]
       }
       function initTestCase() {
-        waitUntil(function() { return store.foamyApproves && store.entries.length === 2 }, "the Foamy source and both rows load")
+        waitUntil(function() { return store.sourceKind === "foamy" && store.entries.length === 2 }, "the Foamy source and both rows load")
         // Foamy lists buttons for rows it has; the rows arrived after its first answer.
         store.refreshLiveActions()
         waitUntil(function() { return (store.liveActions[message().key] || []).length === 1 }, "the button is listed")
@@ -215,7 +214,7 @@ ShellRoot {
         check(store.pressingAction, "the press waits for Foamy")
         // The visit that pressed ends; a new visit and the other monitor's panel are open.
         reopen(panelA)
-        release("invokeCenterActionWithApproval")
+        release("invokeCenterAction")
         settled()
         check(root.presses.length === 1, "Foamy ran the action once")
         check(panelA.opened, "the success leaves the reopened panel open")
@@ -223,7 +222,7 @@ ShellRoot {
         check(headerError(panelA) === "" && headerError(panelB) === "", "no panel shows feedback")
         // A press in the present visit closes that visit, and only that panel.
         panelB.pressAction(row, 0)
-        release("invokeCenterActionWithApproval")
+        release("invokeCenterAction")
         settled()
         waitUntil(function() { return !panelB.opened }, "the visit that pressed closes")
         check(panelA.opened, "the other monitor's panel stays open")
@@ -235,12 +234,12 @@ ShellRoot {
         panelB.activate(row)
         check(store.rowAction !== null && store.rowAction.phase === "asking", "the click asks Foamy")
         reopen(panelB)
-        release("invokeDefaultWithApproval")
+        release("invokeDefault")
         settled()
         check(root.defaults.length === 1, "Foamy ran the default action once")
         check(panelA.opened && panelB.opened, "the success closes no panel of another visit")
         panelA.activate(row)
-        release("invokeDefaultWithApproval")
+        release("invokeDefault")
         settled()
         waitUntil(function() { return !panelA.opened }, "the visit that clicked closes")
         check(panelB.opened, "the other monitor's panel stays open")
@@ -252,12 +251,12 @@ ShellRoot {
         root.pressReply = "busy"
         panelA.pressAction(row, 0)
         reopen(panelA)
-        release("invokeCenterActionWithApproval")
+        release("invokeCenterAction")
         settled()
         check(store.focusError !== "", "the service has the error")
         check(headerError(panelA) === "" && headerError(panelB) === "", "no other visit shows the old error")
         panelB.pressAction(row, 0)
-        release("invokeCenterActionWithApproval")
+        release("invokeCenterAction")
         settled()
         waitUntil(function() { return headerError(panelB) === "This notification is already being opened. Try again." }, "the visit that pressed shows its error")
         check(headerError(panelA) === "", "the other monitor's panel does not")
@@ -271,8 +270,8 @@ ShellRoot {
         panelA.pressAction(row, 0)
         // Foamy is looked at again (it may have been replaced): the press is dropped.
         store.resolveSource()
-        waitUntil(function() { return store.rowAction === null && store.foamyApproves && (store.liveActions[row.key] || []).length === 1 }, "the new Foamy is ready")
-        release("invokeCenterActionWithApproval")
+        waitUntil(function() { return store.rowAction === null && store.sourceKind === "foamy" && (store.liveActions[row.key] || []).length === 1 }, "the new Foamy is ready")
+        release("invokeCenterAction")
         waitUntil(function() { return root.presses.length === before + 1 }, "the old Foamy answered late")
         settled()
         check(panelA.opened && panelB.opened, "the late answer closes nothing")
@@ -280,7 +279,7 @@ ShellRoot {
         // The next press is not blocked by the dropped one.
         panelA.pressAction(row, 0)
         check(store.pressingAction, "the next press goes")
-        release("invokeCenterActionWithApproval")
+        release("invokeCenterAction")
         settled()
         waitUntil(function() { return !panelA.opened }, "the next press closes its visit")
         check(panelB.opened, "and only its visit")
@@ -320,7 +319,7 @@ ShellRoot {
         } else {
           root.pressReply = "busy"
           panelA.pressAction(row, 0)
-          release("invokeCenterActionWithApproval")
+          release("invokeCenterAction")
           settled()
         }
         waitUntil(function() { return feedback(panelA) === expected }, "A displays its own feedback")
@@ -328,21 +327,16 @@ ShellRoot {
         root.pressReply = "invalid"
         panelB.pressAction(row, 0)
         const keptWhileRunning = store.pressingAction && feedback(panelA) === expected
-        release("invokeCenterActionWithApproval")
+        release("invokeCenterAction")
         settled()
         check(keptWhileRunning, "starting B's action keeps A's feedback")
         check(headerError(panelB) === "The notification action request was invalid.", "B displays its own failure")
         check(feedback(panelA) === expected, "B's failure keeps A's feedback")
         reopen(panelB)
         check(headerError(panelB) === "" && feedback(panelA) === expected, "closing and reopening B keeps A's feedback")
-        root.pressReply = "approval"
-        panelB.pressAction(row, 0)
-        release("invokeCenterActionWithApproval")
-        settled()
-        check(headerError(panelB).includes("approval prompt") && feedback(panelA) === expected, "only B shows its approval hint")
         root.pressReply = "invoked"
         panelB.pressAction(row, 0)
-        release("invokeCenterActionWithApproval")
+        release("invokeCenterAction")
         settled()
         check(!panelB.opened && feedback(panelA) === expected, "B succeeds and closes while A keeps its feedback")
         reopen(panelA)
@@ -378,7 +372,7 @@ ShellRoot {
 
 # Each action waits until the test opens its gate ($HOME/gate-NAME), then
 # goes on once. A gate that never opens fails the action, bounded below the
-# center's 5 s deadline for invokeDefaultWithApproval.
+# center's 5 s deadline for invokeDefault.
 WAIT = r"""gate="$HOME/gate-$1"
 for _ in $(seq 1 400); do [ -e "$gate" ] && break; sleep 0.01; done
 [ -e "$gate" ] || { echo "gate $1 never opened" >&2; exit 1; }
@@ -390,7 +384,7 @@ FAKEBIN = {
     + "wait_gate() {\n"
     + WAIT
     + "}\n"
-    + 'case "$2" in invokeCenterActionWithApproval | invokeDefaultWithApproval) wait_gate "$2" || exit 1 ;; esac\n'
+    + 'case "$2" in invokeCenterAction | invokeDefault) wait_gate "$2" || exit 1 ;; esac\n'
     + 'exec qs ipc -n -p "${FOAMY_OUT%/out}/shell" call "$@"\n',
     "xdg-open": "#!/bin/sh\nexit 0\n",
     # The editor the opener prefers: it opens the private copy after its gate.
