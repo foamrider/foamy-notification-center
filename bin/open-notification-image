@@ -5,9 +5,9 @@
 # version the panel showed: a private full-resolution PNG
 # while it is unchanged since its preview was accepted (editable), else the
 # accepted copy (view only). It never takes a path from its caller. Prints
-# what it opened: "original REVISION" (which `opened` removes only while
-# unchanged) or "copy" for a preview. "edit-preview" asks the panel to keep the row
-# and show why Edit opened the viewer. Exit 2:
+# which file it handed off: "original REVISION" for a full-size image or
+# "copy" for a preview. Neither confirms that the application displayed it.
+# "edit-preview" tells the panel why Edit launched the viewer. Exit 2:
 # refused; 4: nothing to open (both print "revision REVISION" when the
 # helper answered for that row version, for the app focus that follows); 5:
 # the row changed since the panel showed it (nothing opens); 1: the helper,

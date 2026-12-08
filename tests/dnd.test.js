@@ -6,7 +6,7 @@ const test = require("node:test")
 const source = fs.readFileSync(path.join(__dirname,"../Service.qml"),"utf8")
 function service() {
   let refreshes = 0
-  const state = vm.createContext({ doNotDisturb:false,dndKnown:false,dndError:"",console:{warn(){}},dndProc:{running:false,command:[]},dndRefresh:{restart(){ refreshes++ }} })
+  const state = vm.createContext({ dndTogglePending:false,doNotDisturb:false,dndKnown:false,dndError:"",console:{warn(){}},dndProc:{running:false,command:[]},dndRefresh:{restart(){ refreshes++ }} })
   state.root=state
   for (const name of ["refreshDnd","toggleDnd","applyDndResult"]) {
     const start=source.indexOf(`  function ${name}(`)
@@ -33,7 +33,7 @@ test("external refresh waits for an active toggle",()=>{
   state.refreshDnd()
   assert.equal(state.refreshes(),1)
   assert.equal(state.dndProc.command[2],"toggleDnd")
-  state.dndProc.running=false
+  state.dndProc.running=false;state.dndProc.launched=false
   state.refreshDnd()
   assert.equal(state.dndProc.command[2],"isDnd")
 })
@@ -66,6 +66,24 @@ test("a silencing command that can't start shows the error instead of a dead tog
   state.dndProc.dndOutput.text="on\n"
   state.refreshDnd();state.dndProc.exit(0,0)
   assert.equal(state.doNotDisturb,true);assert.equal(state.dndKnown,true);assert.equal(state.dndError,"");assert.equal(snoozeRefreshes,2)
+})
+test("a bell toggle queued behind a failed status read starts once",()=>{
+  const state=service(), later=[]
+  state.refreshSnooze=()=>{}
+  state.dndProc=processFixture(source,"dndProc",state,{Qt:{callLater(fn){later.push(fn)}},dndOutput:{text:""}})
+  state.refreshDnd()
+  state.toggleDnd()
+  state.toggleDnd()
+  assert.equal(state.dndProc.command[2],"isDnd")
+  state.dndProc.failStart()
+  for(const fn of later) fn()
+  assert.equal(state.dndProc.command[2],"toggleDnd")
+  assert.equal(state.dndProc.running,true)
+  state.refreshSettingsPersistence=()=>{}
+  state.dndProc.dndOutput.text="on"
+  state.dndProc.exit(0,0)
+  assert.equal(state.doNotDisturb,true)
+  assert.equal(later.length,1,"no second toggle was queued")
 })
 test("snooze commands that can't start report an error; a probe that can't start hides snooze",()=>{
   const state=vm.createContext({snoozeAvailable:true,snoozeError:"",console:{warn(){}},refreshDnd(){ state.dndRefreshes++ },refreshSettingsPersistence(){},dndRefreshes:0})

@@ -10,8 +10,7 @@ gate:
 - header and screenshot errors survive another visit's actions and end with their own visit;
 - a delayed answer from a Foamy that was replaced meanwhile closes nothing,
   says nothing and does not block the next action;
-- a delayed screenshot opener success still removes the opened row from the
-  archive after its visit has ended, and closes no panel.
+- a screenshot viewer that fails after handoff leaves the archived row available for retry.
 
   python3 tests/action-visits.py
 
@@ -98,8 +97,9 @@ ShellRoot {
     environment: store.storeEnvironment
     stdout: StdioCollector { onStreamFinished: root.stored = JSON.parse(text).map(function(row) { return row.key }) }
   }
-  // Opens one gate: the omarchy-shell or omasnap double waiting on it goes on.
+  // Opens one gate: the omarchy-shell or viewer double waiting on it goes on.
   Process { id: gate }
+  FileView { id: failedViewer; path: Quickshell.env("HOME") + "/viewer-result"; watchChanges: true; onFileChanged: reload() }
 
   component Bar: QtObject {
     property string position: "top"
@@ -292,7 +292,7 @@ ShellRoot {
       function test_5_feedback_survives_other_visit(data) {
         open(panelA); open(panelB)
         const row = message()
-        const shot = store.entries.find(entry => entry.fileAction === "edit-screenshot")
+        const shot = store.entries.find(entry => entry.fileAction === "screenshot-buttons")
         const busy = "This notification is already being opened. Try again."
         const expected = data.screenshot ? "Couldn’t edit the original. Showing the saved preview." : busy
         function feedback(panel) {
@@ -311,7 +311,7 @@ ShellRoot {
           gate.command = ["mv", file, file + ".away"]
           gate.running = true
           waitUntil(function() { return !gate.running }, "the original is unavailable")
-          panelA.activate(shot)
+          panelA.pressAction(shot, 1)
           settled()
           gate.command = ["mv", file + ".away", file]
           gate.running = true
@@ -343,20 +343,22 @@ ShellRoot {
         waitUntil(function() { return feedback(panelA) === "" && headerError(panelA) === "" }, "A's next visit renders without the retired message")
       }
 
-      function test_6_delayed_opener_success_settles_the_archive() {
+      function test_6_viewer_fails_after_handoff() {
         open(panelA); open(panelB)
-        var shot = store.entries.filter(function(entry) { return entry.fileAction === "edit-screenshot" })[0]
+        var shot = store.entries.filter(function(entry) { return entry.fileAction === "screenshot-buttons" })[0]
         check(!!shot, "the screenshot row is listed")
+        release("fail-viewer")
         panelA.activate(shot)
         check(store.rowAction !== null && store.rowAction.phase === "opening", "the opener runs")
         reopen(panelA)
-        release("omasnap")
         settled()
-        waitUntil(function() { return !store.entries.some(function(entry) { return entry.key === shot.key }) }, "the opened row leaves the list")
+        release("viewer")
+        waitUntil(function() { return failedViewer.text() === "failed" }, "the detached viewer reached its failure")
+        waitUntil(function() { return !store.openedQueue.length }, "archive operations finished")
         root.stored = null
         reader.running = true
         waitUntil(function() { return root.stored !== null }, "the archive was read")
-        check(root.stored.indexOf(shot.key) < 0, "the opened row is gone from the archive")
+        check(root.stored.indexOf(shot.key) >= 0, "a late viewer failure must keep the screenshot in the archive")
         check(panelA.opened && panelB.opened, "the success closes no panel of another visit")
       }
 
@@ -386,13 +388,15 @@ FAKEBIN = {
     + "}\n"
     + 'case "$2" in invokeCenterAction | invokeDefault) wait_gate "$2" || exit 1 ;; esac\n'
     + 'exec qs ipc -n -p "${FOAMY_OUT%/out}/shell" call "$@"\n',
-    "xdg-open": "#!/bin/sh\nexit 0\n",
-    # The editor the opener prefers: it opens the private copy after its gate.
-    "omasnap": "#!/bin/bash\nwait_gate() {\n" + WAIT + "}\nwait_gate omasnap || exit 3\n",
+    "xdg-open": '#!/bin/bash\n[ -e "$HOME/gate-fail-viewer" ] || exit 0\nwait_gate() {\n'
+    + WAIT
+    + '}\nwait_gate viewer || exit 3\nprintf failed > "$HOME/viewer-result"\nexit 7\n',
+    "omasnap": "#!/bin/sh\nexit 1\n",
 }
 
 
 def write_fixtures(home):
+    (home / "viewer-result").write_text("waiting")
     state = home / ".local/state/omarchy/notifications"
     history = state / "history"
     history.mkdir(parents=True)
@@ -403,6 +407,8 @@ def write_fixtures(home):
     (history / f"{stamp}-1.json").write_text(
         json.dumps({"timestamp": stamp, "app": "Chat", "summary": "A message", "body": "Hello"})
     )
+    open_image = ["xdg-open", str(image)]
+    edit_image = ["omasnap", "--recent", "0123456789abcdef" * 2, str(image)]
     (history / f"{stamp + 1}-2.json").write_text(
         json.dumps(
             {
@@ -411,7 +417,10 @@ def write_fixtures(home):
                 "summary": "Screenshot saved to clipboard and file",
                 "body": "Edit with Super + Alt + , (or click this)",
                 "image": str(image),
-                "execArgv": json.dumps(["omasnap", str(image)]),
+                "execArgv": json.dumps(open_image),
+                "execActions": json.dumps(
+                    [{"label": "Open", "argv": open_image}, {"label": "Edit", "argv": edit_image}]
+                ),
             }
         )
     )

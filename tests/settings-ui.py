@@ -29,7 +29,7 @@ import harness  # noqa: E402  (foamy-kit's preview/harness.py)
 
 PLUGIN = Path(__file__).resolve().parents[1]
 # Test functions in SHELL; QtTest's pass count also includes its initTestCase.
-CASES = 17
+CASES = 24
 
 SHELL = r"""pragma ComponentBehavior: Bound
 import QtQuick
@@ -49,11 +49,13 @@ ShellRoot {
   FileView { id: language; path: Quickshell.env("OMARCHY_LANGUAGE_FILE") }
   property var config: ({})
   property bool failSave: false
+  signal centerWriteRequested(string id, string key, string valueJson)
   // Hold the peer's configuration reload independently of its write result.
   property var heldPopupSettings: null
   property string popupReadError: ""
   property string popupWriteError: ""
   property int heldPopupReads: 0
+  signal dndRead()
   property bool dnd: false
   property int snoozedMinutes: 0
   property bool foamySourceEnabled: false
@@ -74,7 +76,7 @@ ShellRoot {
     function snoozes(): string { return "{}" }
     function unsnooze(key: string): string { root.unsnoozed = root.unsnoozed.concat([key]); root.snoozedMinutes=0; return "ok" }
     function snoozeAll(minutes: string): string { root.snoozedMinutes=Number(minutes); return "ok" }
-    function isDnd(): string { return root.dnd ? "on" : "off" }
+    function isDnd(): string { root.dndRead(); return root.dnd ? "on" : "off" }
     function toggleDnd(): string { root.dnd = !root.dnd; return root.dnd ? "on" : "off" }
   }
   FileView {
@@ -124,6 +126,7 @@ ShellRoot {
         return "saving"
       }
       var next = JSON.parse(configFile.text())
+      root.popupWriteError = ""
       next.plugins.filter(function(p) { return p.id === "foamy.notifications" })[0][key] = value
       configFile.setText(JSON.stringify(next))
       root.config = next
@@ -137,10 +140,13 @@ ShellRoot {
   IpcHandler {
     target: "shell"
     function setBarWidget(id: string, key: string, valueJson: string, selectorJson: string): string {
-      if (root.failSave) return "fixture save failure"
+      var reject = root.failSave
+      root.centerWriteRequested(id, key, valueJson)
+      if (reject) return "fixture save failure"
       var next = JSON.parse(configFile.text())
-      if (id !== "foamy.notification-center") return "invalid widget"
-      next.bar.layout.right[0][key] = JSON.parse(valueJson)
+      var entry = next.bar.layout.right.find(item => item.id === id)
+      if (!entry) return "invalid widget"
+      entry[key] = JSON.parse(valueJson)
       configFile.setText(JSON.stringify(next))
       root.config = next
       return "ok"
@@ -194,6 +200,13 @@ ShellRoot {
       height: sim.anchor.height
       bar: bar
       settings: root.config.bar ? root.config.bar.layout.right[0] : ({})
+    }
+    Component {
+      id: secondPanel
+      Plugin.Panel {
+        bar: bar; width: sim.anchor.width; height: sim.anchor.height
+        settings: root.config.bar ? root.config.bar.layout.right.find(entry => entry.id === moduleName) || ({}) : ({})
+      }
     }
     property bool ready: false
     Timer { interval: 500; running: true; onTriggered: window.ready = true }
@@ -417,6 +430,60 @@ ShellRoot {
         tryVerify(function() { return panel.view.activeFocus }, roundTrip)
         } catch (error) { console.log("SETTINGS_FAILURE save", error.message, error.stack); throw error }
       }
+      function test_04_center_cross_panel_retry_data() {
+        return [{tag: "same entry and key", sameEntry: true, sameKey: true},
+                {tag: "same entry, other key", sameEntry: true, sameKey: false},
+                {tag: "other entry, same key", sameEntry: false, sameKey: true}]
+      }
+      function test_04_center_cross_panel_retry(data) {
+        var id = data.sameEntry ? panel.moduleName : "fixture.notification-center"
+        var other = secondPanel.createObject(sim.anchor, {moduleName: id})
+        try {
+          panel.savePreference("center", "keepDays", 30)
+          tryVerify(function() { return !panel.saving && root.config.bar.layout.right[0].keepDays === 30 }, roundTrip)
+          root.failSave = true
+          panel.savePreference("center", "keepDays", 5)
+          tryVerify(function() { return panel.canRetrySettings }, roundTrip, "the first panel can retry its failed write")
+          root.failSave = false
+          var key = data.sameKey ? "keepDays" : "maxItems"
+          var value = data.sameKey ? 90 : 950
+          other.savePreference("center", key, value)
+          tryVerify(function() { return !other.saving && other.settings[key] === value }, roundTrip, "the second entry reflects the write")
+          var current = !data.sameKey || !data.sameEntry
+          var offered = panel.canRetrySettings
+          panel.retrySettingsSave()
+          tryVerify(function() { return !panel.saving && !panel.canRetrySettings }, roundTrip)
+          compare(root.config.bar.layout.right[0].keepDays, current ? 5 : 90, "Retry must preserve a newer edit for the same entry and key")
+          compare(offered, current, "Retry is offered only for the current failure")
+          compare(panel.settingsError, "")
+        } catch (error) { console.log("SETTINGS_FAILURE center cross-panel", data.tag, root.config.bar.layout.right[0].keepDays, error.stack); throw error }
+        finally { root.failSave = false; other.destroy() }
+      }
+      function test_04_center_newer_edit_during_failed_write() {
+        var other = secondPanel.createObject(sim.anchor)
+        var superseded = false
+        function editDuringWrite(id, key, valueJson) {
+          if (id !== panel.moduleName || key !== "keepDays" || valueJson !== "5") return
+          superseded = true
+          root.failSave = false
+          panel.savePreference("center", key, 7)
+          other.savePreference("center", key, 90)
+        }
+        try {
+          panel.savePreference("center", "keepDays", 30)
+          tryVerify(function() { return !panel.saving && panel.settings.keepDays === 30 }, roundTrip)
+          root.failSave = true
+          root.centerWriteRequested.connect(editDuringWrite)
+          panel.savePreference("center", "keepDays", 5)
+          tryVerify(function() { return superseded && !panel.saving && !other.saving && panel.settings.keepDays === 90 }, roundTrip)
+          panel.retrySettingsSave()
+          settle()
+          compare(root.config.bar.layout.right[0].keepDays, 90, "a late failure must not restore Retry or send the queued 7")
+          verify(!panel.canRetrySettings)
+          compare(panel.settingsError, "")
+        } catch (error) { console.log("SETTINGS_FAILURE center queued write", root.config.bar.layout.right[0].keepDays, error.stack); throw error }
+        finally { root.centerWriteRequested.disconnect(editDuringWrite); root.failSave = false; other.destroy() }
+      }
       function test_04_invalid_and_failed_saves() {
         try {
         panel.openSettings()
@@ -478,6 +545,50 @@ ShellRoot {
         toggle.clicked()
         tryVerify(function() { return root.heldPopupReads > reads }, roundTrip, "the peer answered the save readback")
         return toggle
+      }
+      function test_04_popup_cross_panel_retry_data() {
+        return [{tag: "failed before the other edit", failed: true}, {tag: "older writes still pending", failed: false}]
+      }
+      function test_04_popup_cross_panel_retry(data) {
+        var other = secondPanel.createObject(sim.anchor)
+        try {
+          settle()
+          panel.openSettings()
+          settle()
+          var key = "normalTimeoutSec"
+          other.savePreference("popups", key, 10)
+          tryVerify(function() { return !other.saving && panel.popupSettings[key] === 10 }, roundTrip)
+          root.heldPopupSettings = {normalTimeoutSec: 10}
+          root.popupWriteError = data.failed ? "Omarchy cannot save plugin settings" : ""
+          var reads = root.heldPopupReads
+          panel.savePreference("popups", key, 12)
+          tryVerify(function() { return root.heldPopupReads > reads }, roundTrip)
+          if (data.failed) {
+            tryVerify(function() { return !panel.saving && panel.canRetrySettings }, roundTrip, "the failed edit can be retried")
+            root.heldPopupSettings = null
+            var compact = !panel.popupSettings.compact
+            other.savePreference("popups", "compact", compact)
+            tryVerify(function() { return !other.saving && panel.popupSettings.compact === compact }, roundTrip)
+            verify(panel.canRetrySettings, "an unrelated edit preserves Retry")
+          } else {
+            // The other panel must supersede both the active 12 and the queued 13.
+            panel.savePreference("popups", key, 13)
+            root.heldPopupSettings = null
+          }
+          other.savePreference("popups", key, 15)
+          tryVerify(function() { return !other.saving && !panel.saving && other.popupSettings[key] === 15
+                                        && panel.popupSettings[key] === 15 }, roundTrip, "both panels read the new value")
+          panel.retrySettingsSave()
+          settle()
+          compare(root.config.plugins[0][key], 15, "Retry in the first panel must preserve the second panel's edit")
+          verify(!panel.canRetrySettings)
+          compare(panel.settingsError, "")
+        } catch (error) { console.log("SETTINGS_FAILURE cross-panel Retry", root.config.plugins[0].normalTimeoutSec, error.stack); throw error }
+        finally {
+          other.destroy()
+          root.heldPopupSettings = null
+          root.popupWriteError = ""
+        }
       }
       function test_04_popup_delayed_reload() {
         try {
@@ -547,6 +658,36 @@ ShellRoot {
         } finally {
           root.popupReadError = ""
           root.heldPopupSettings = null
+        }
+      }
+      function test_04_popup_superseded_failure() {
+        try {
+          settle()
+          panel.openSettings()
+          settle()
+          panel.savePreference("popups", "normalTimeoutSec", 10)
+          tryVerify(function() { return !panel.saving && root.config.plugins[0].normalTimeoutSec === 10 }, roundTrip)
+          settle()
+          root.heldPopupSettings = {normalTimeoutSec: 10}
+          var reads = root.heldPopupReads
+          panel.savePreference("popups", "normalTimeoutSec", 12)
+          tryVerify(function() { return root.heldPopupReads > reads }, roundTrip, "the first edit is awaiting confirmation")
+          panel.savePreference("popups", "normalTimeoutSec", 15)
+          // Fail the first write. Let the queued edit use the peer's real save path.
+          root.popupWriteError = "Omarchy cannot save plugin settings"
+          root.heldPopupSettings = null
+          store.peerPreferencesChanged()
+          tryVerify(function() { return !panel.saving && panel.popupSettings.normalTimeoutSec === 15
+                                        && root.config.plugins[0].normalTimeoutSec === 15 }, roundTrip, "the later edit was saved")
+          panel.retrySettingsSave()
+          settle()
+          compare(root.config.plugins[0].normalTimeoutSec, 15, "Retry must not resend the superseded 12-second setting")
+          verify(!panel.canRetrySettings)
+          compare(panel.settingsError, "")
+        } catch (error) { console.log("SETTINGS_FAILURE superseded edit", root.config.plugins[0].normalTimeoutSec, error.stack); throw error }
+        finally {
+          root.heldPopupSettings = null
+          root.popupWriteError = ""
         }
       }
       function test_04_popup_write_error() {
@@ -678,9 +819,9 @@ ShellRoot {
         writeFile(editorReady, "ready")
         panel.activate(row)
         tryCompare(panel, "opened", false, roundTrip)
-        // The unchanged original opened, so `opened` removes that row version.
-        tryVerify(function() { return store.entries.length === 0 }, roundTrip, "the opened screenshot's row is removed")
-        storedUntil(function(keys) { return keys.length === 0 }, "the opened screenshot's row is gone from the archive")
+        storedUntil(function(keys) { return keys.indexOf(row.key) >= 0 }, "the editor launch keeps the screenshot in history")
+        panel.remove(row.key)
+        storedUntil(function(keys) { return keys.indexOf(row.key) < 0 }, "the screenshot can still be dismissed explicitly")
         } catch (error) { console.log("SETTINGS_FAILURE screenshot", error.message, error.stack); throw error }
       }
       // A shown NotificationRow whose entry is still listed (a removed card
@@ -802,10 +943,23 @@ ShellRoot {
         compare(line.text, warning)
         panel.close()
         compare(bell.tooltipText, warning)
-        var oldDnd = root.dnd
-        tryCompare(store, "dndBusy", false, roundTrip)
-        mouseClick(bell, bell.width / 2, bell.height / 2, Qt.RightButton)
-        tryCompare(panel, "dnd", !oldDnd, roundTrip)
+        tryCompare(panel.popupPanel, "visible", false, roundTrip, "the popup has finished closing")
+        var oldDnd = root.dnd, clicked = false, readInFlight = false
+        // Snooze refreshes isDnd. Deliver the real bell click while the daemon
+        // holds that read, before it can return its snapshot to the center.
+        function clickDuringRead() {
+          if (clicked) return
+          clicked = true
+          readInFlight = store.dndBusy
+          mouseClick(bell, bell.width / 2, bell.height / 2, Qt.RightButton)
+        }
+        root.dndRead.connect(clickDuringRead)
+        try {
+          store.refreshDnd()
+          tryVerify(function() { return clicked }, roundTrip, "the bell was clicked during the refresh")
+          verify(readInFlight)
+          tryCompare(panel, "dnd", !oldDnd, roundTrip, "the bell toggle survives an in-flight status read")
+        } finally { root.dndRead.disconnect(clickDuringRead) }
         compare(panel.opened, false)
         compare(bell.tooltipText, warning, "the originating bell still reports session-only changes")
         root.persistenceStatus = ""
@@ -861,7 +1015,14 @@ def write_fixtures(home):
             {
                 "version": 1,
                 "other": "preserved",
-                "bar": {"layout": {"right": [{"id": "foamy.notification-center", "browserGrouping": "hostname"}]}},
+                "bar": {
+                    "layout": {
+                        "right": [
+                            {"id": "foamy.notification-center", "browserGrouping": "hostname"},
+                            {"id": "fixture.notification-center"},
+                        ]
+                    }
+                },
                 "plugins": [{"id": "foamy.notifications", "browserGrouping": "hostname", "useBrowserFavicons": True}],
             }
         )
@@ -898,8 +1059,9 @@ for host in harness.available_hosts(what="settings-ui"):
     double = run.out / "omarchy-double.log"
     double = double.read_text().splitlines() if double.exists() else []
     # The center's saves went through the omarchy double (the CLI save path)
-    # and never touched another plugin's entry.
+    # and only the dedicated separate-entry case writes the fixture entry.
     saves = [line for line in double if line.startswith("omarchy bar set foamy.notification-center ")]
+    other_writes = [line for line in double if line not in saves]
     warnings = [
         line for line in run.log.splitlines() if "WARN" in line and "/plugin/" in line and "/plugin/kit/" not in line
     ]
@@ -917,7 +1079,7 @@ for host in harness.available_hosts(what="settings-ui"):
         and not warnings
         and not run.host_commands()
         and len(saves) >= 3
-        and saves == double
+        and other_writes == ["omarchy bar set fixture.notification-center keepDays 90 --json"]
     ):
         print(f"{host}: settings-ui passed ({len(saves)} center saves)")
         run.cleanup()
