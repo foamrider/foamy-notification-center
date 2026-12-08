@@ -126,7 +126,6 @@ Ui.Panel {
   property int popupGeneration: 0
   property var pendingPopupPreferences: ({})
   property var activePopupSave: null
-  property bool awaitingPeerSave: false
   property string peerSaveError: ""
   property var peerLastFailed: null
   readonly property bool saving: prefs.saving || activePopupSave !== null
@@ -174,6 +173,8 @@ Ui.Panel {
     var result = JSON.parse(raw)
     if (!result || !result.settings || typeof result.settings !== "object")
       throw Error("Invalid settings response")
+    if (result.saveError !== undefined && (typeof result.saveError !== "string" || result.saveError.length > 256))
+      throw Error("Invalid save error")
     var values = {}
     Preferences.popupFields.forEach(function (field) {
       if (!Preferences.valid("popups", field.key, result.settings[field.key]))
@@ -185,7 +186,9 @@ Ui.Panel {
     return {
       settings: values,
       saving: !!result.saving,
-      saveError: String(result.saveError || "")
+      // A failed reload returns the last valid settings, even if they match the edit.
+      current: result.error === undefined || result.error === "",
+      saveError: result.saveError || ""
     }
   }
   function applyPopupPreferences(raw) {
@@ -260,29 +263,36 @@ Ui.Panel {
       scope: "popups",
       key: next.key,
       value: next.value,
-      gen: gen
+      gen: gen,
+      phase: "sending"
     }
     // Leading space: on FoamyPeerIpc's CLI path `qs ipc` would split a JSON
     // array argument into a list (or read a negative number as an option).
     peer.call("foamy.notifications", "setPreference", [next.key, " " + JSON.stringify(next.value)], function (ok, output) {
       if (!root.activePopupSave || root.activePopupSave.gen !== gen)
         return
-      if (ok && String(output).trim() === "saving")
-        root.awaitingPeerSave = true
-      else
+      const phase = root.activePopupSave.phase
+      if (phase !== "sending" && phase !== "changed")
+        throw new Error("Popup save acknowledgment while " + phase)
+      if (!ok || String(output).trim() !== "saving") {
         root.finishPopupPreference(gen, false, null)
+        return
+      }
+      // A change can arrive while the CLI acknowledgment is still in flight.
+      root.activePopupSave.phase = "waiting"
+      if (phase === "changed")
+        root.checkPopupSave(gen)
     })
   }
   // A failed save: the field shows the stored value again and accepts the same
   // number as a fresh attempt ("Try again" must be able to retry it).
   signal preferenceFailed(string scope, string key, var value)
-  function finishPopupPreference(gen, ok, nextSettings) {
+  function finishPopupPreference(gen, ok, nextSettings, error) {
     if (!activePopupSave || activePopupSave.gen !== gen)
       return
     var done = activePopupSave
     popupGeneration++
     activePopupSave = null
-    awaitingPeerSave = false
     if (nextSettings) {
       popupSettingsAvailable = true
       popupSettings = nextSettings
@@ -293,7 +303,7 @@ Ui.Panel {
       popupPending = overlay
     }
     if (!ok) {
-      peerSaveError = "Could not save settings. Try again."
+      peerSaveError = error || "Could not save settings. Try again."
       peerLastFailed = {
         key: done.key,
         value: done.value
@@ -306,27 +316,53 @@ Ui.Panel {
       root.reloadPopupPreferences()
     })
   }
+  function checkPopupSave(gen) {
+    activePopupSave.phase = "checking"
+    peer.call("foamy.notifications", "preferences", [], function (ok, output) {
+      const save = root.activePopupSave
+      if (!save || save.gen !== gen)
+        return
+      // Changes during this read supersede its snapshot. One fresh read
+      // covers them all, even if the old reply matches or reports an error.
+      if (save.phase === "recheck") {
+        root.checkPopupSave(gen)
+        return
+      }
+      save.phase = "waiting"
+      var parsed = null
+      try {
+        parsed = ok ? root.parsePopupPreferences(output) : null
+      } catch (e) {
+        parsed = null
+      }
+      // The peer may signal idle before its configuration reload. Wait for
+      // the matching value on a later change, up to the existing deadline.
+      if (parsed && parsed.saving)
+        return
+      if (!parsed)
+        root.finishPopupPreference(gen, false, null)
+      else if (parsed.saveError)
+        root.finishPopupPreference(gen, false, parsed.settings, parsed.saveError)
+      else if (!parsed.current)
+        root.finishPopupPreference(gen, false, null)
+      else if (parsed.settings[save.key] === save.value)
+        root.finishPopupPreference(gen, true, parsed.settings)
+    })
+  }
   Connections {
     target: root.store
     function onPeerPreferencesChanged() {
-      if (!root.awaitingPeerSave || !root.activePopupSave) {
+      var save = root.activePopupSave
+      if (!save)
         root.reloadPopupPreferences()
-        return
-      }
-      var gen = root.activePopupSave.gen
-      peer.call("foamy.notifications", "preferences", [], function (ok, output) {
-        if (!root.activePopupSave || root.activePopupSave.gen !== gen)
-          return
-        var parsed = null
-        try {
-          parsed = ok ? root.parsePopupPreferences(output) : null
-        } catch (e) {
-          parsed = null
-        }
-        if (parsed && parsed.saving)
-          return
-        root.finishPopupPreference(gen, !!parsed && !parsed.saveError, parsed ? parsed.settings : null)
-      })
+      else if (save.phase === "waiting")
+        root.checkPopupSave(save.gen)
+      else if (save.phase === "sending")
+        save.phase = "changed"
+      else if (save.phase === "checking")
+        save.phase = "recheck"
+      else if (save.phase !== "changed" && save.phase !== "recheck")
+        throw new Error("Popup preference change while " + save.phase)
     }
   }
   FoamyPeerIpc {
