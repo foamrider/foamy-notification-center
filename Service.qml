@@ -464,16 +464,9 @@ Item {
         actionFailed(operation, result === "full-size-preview" ? "Could not prepare the full-size screenshot. Showing the saved preview." : "Couldn’t edit the original. Showing the saved preview.")
         return
       }
-      // A row leaves history after the opener only while it is still the
-      // version the opener saw ("original REVISION", or the revision before
-      // the app focus). A row whose copy the viewer is opening ("copy"), or
-      // whose version is unknown, stays: removing it deletes the copy or
-      // could delete a newer notification with the same key.
-      const opened = /^original ([0-9a-f]{64})$/.exec(result)
-      if (opening) {
-        if (opened)
-          removeOpened(operation.entry.key, opened[1])
-      } else if (operation.revision)
+      // A picture launcher can return before the viewer displays the image.
+      // Only a confirmed focus of the sending app dismisses the clicked revision.
+      if (operation.phase === "focusing" && operation.revision)
         removeOpened(operation.entry.key, operation.revision)
       root.focusCompleted(operation.visit)
     } else if (opening || exitCode !== 3 || exitStatus !== 0) {
@@ -962,7 +955,8 @@ Item {
   property bool doNotDisturb: false
   property bool dndKnown: false
   property string dndError: ""
-  readonly property bool dndBusy: dndProc.running
+  readonly property bool dndBusy: dndProc.launched || dndProc.running
+  property bool dndTogglePending: false
 
   property bool snoozeAvailable: false
   readonly property bool snoozeBusy: snoozeProc.running
@@ -1042,7 +1036,9 @@ Item {
   }
 
   function refreshDnd() {
-    if (dndProc.running) {
+    if (dndTogglePending)
+      return
+    if (dndProc.running || dndProc.launched) {
       dndRefresh.restart()
       return
     }
@@ -1053,8 +1049,14 @@ Item {
   }
 
   function toggleDnd() {
-    if (dndProc.running)
+    if (dndProc.running || dndProc.launched) {
+      // A background status read must yield to a bell click. Repeated presses
+      // while the same toggle is pending share that request.
+      if (dndProc.command[2] === "isDnd")
+        dndTogglePending = true
       return
+    }
+    dndTogglePending = false
     // Toggle in the daemon so a concurrent external change cannot invert stale UI state.
     dndProc.command = ["omarchy-shell", "notifications", "toggleDnd"]
     dndProc.launched = true
@@ -1088,10 +1090,17 @@ Item {
         root.refreshSettingsPersistence()
       root.refreshSnooze()
     }
-    onRunningChanged: if (!running && launched) {
-      launched = false
-      root.applyDndResult(127, 0, "")
-      root.refreshSnooze()
+    onRunningChanged: if (!running) {
+      if (launched) {
+        launched = false
+        root.applyDndResult(127, 0, "")
+        root.refreshSnooze()
+      }
+      if (root.dndTogglePending)
+        Qt.callLater(function () {
+          if (root.dndTogglePending)
+            root.toggleDnd()
+        })
     }
   }
 

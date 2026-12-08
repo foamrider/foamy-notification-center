@@ -309,27 +309,10 @@ test("live sender actions win for other pictures and their expired rows use the 
   expired.focusProc.running=false; expired.finishFocus(0,0,"unavailable")
   assert.deepEqual(Array.from(expired.focusProc.command),["timeout","--kill-after=1s","20s","bash","/plugin/bin/open-notification-image",intent,"100-1",SHOWN])
   assert.equal(expired.removed.length,0)
-  // The opener names the row version it opened; the removal goes through
-  // `opened`, which removes only that version. Other output removes nothing.
-  const revision="0123456789abcdef".repeat(4)
-  expired.focusProc.running=false; expired.finishFocus(0,0,`original ${revision}\n`)
-  assert.equal(expired.removed.length,0); assert.equal(expired.completed,1)
-  assert.deepEqual(Array.from(expired.openedProc.command),["helper","opened","100-1",revision])
-  expired.openedProc.running=false; expired.finishOpened(0,0,'{"ok":true,"removed":true}\n')
-  assert.deepEqual(Array.from(expired.removed),[row.key])
-  for(const output of ["",'{"ok":true,"removed":false}','{"ok":false,"error":"x"}']) {
-   const changed=focusService(); changed.focusNotification(row)
-   changed.focusProc.running=false; changed.finishFocus(0,0,"unavailable")
-   changed.focusProc.running=false; changed.finishFocus(0,0,`original ${revision}`)
-   changed.openedProc.running=false; changed.finishOpened(output?0:1,0,output)
-   assert.equal(changed.removed.length,0,output); assert.equal(changed.completed,1)
-  }
-  for(const output of ["","original","original "+revision.toUpperCase(),"copy","original "+revision+"0"]) {
-   const other=focusService(); other.focusNotification(row)
-   other.focusProc.running=false; other.finishFocus(0,0,"unavailable")
-   other.focusProc.running=false; other.finishFocus(0,0,output)
-   assert.equal(other.removed.length,0,output); assert.equal(other.openedProc.running,false,output); assert.equal(other.completed,1)
-  }
+  // The opener identifies the image it handed off. The viewer may still fail.
+  expired.focusProc.running=false; expired.finishFocus(0,0,`original ${SHOWN}\n`)
+  assert.equal(expired.completed,1)
+  assert.equal(expired.openedProc.running,false,"a picture launch must not dismiss the row")
  }
 })
 test("screenshot cards and both buttons open the clicked revision without a peer command", () => {
@@ -1089,7 +1072,7 @@ test("the opener refuses a reply it cannot open as named, checking bytes in the 
 // Opening the copy must not delete it: the real opener's reply goes through
 // Service.qml's flow, whose removal is the helper's real `opened`, then the
 // panel's own `remove` bookkeeping.
-test("a click that opens the archived copy keeps the row and its copy; one that opens the original, or focuses the app in place of a missing copy, removes that row version only", t => {
+test("launching a viewer keeps the row and its image; focusing the app for a missing image removes only the clicked version", t => {
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),"notification-image-keep-"))
  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
  const p=pictureStore(temp),original=path.join(temp,"shot.png")
@@ -1171,13 +1154,13 @@ test("a click that opens the archived copy keeps the row and its copy; one that 
  const replaced=click("100-2",replace("100-2"))
  assert.equal(replaced.removed.length,0);assert.ok(fs.existsSync(unchangedCopy),"the newer row's copy was deleted")
  assert.deepEqual(keys(),["100-1","100-2","100-3"]);newer("100-2")
- // Opened again, unchanged: that version goes.
- assert.deepEqual(Array.from(click("100-2").removed),["100-2"])
- assert.equal(fs.existsSync(unchangedCopy),false);assert.deepEqual(keys(),["100-1","100-3"])
- // The same for the app focus in place of a missing copy.
+ // Even a zero exit from the opener cannot confirm display of the original.
+ assert.deepEqual(Array.from(click("100-2").removed),[])
+ assert.ok(fs.existsSync(unchangedCopy));assert.deepEqual(keys(),["100-1","100-2","100-3"])
+ // The confirmed app focus removes only the clicked revision.
  assert.equal(click("100-3",replace("100-3")).removed.length,0)
- assert.deepEqual(keys(),["100-1","100-3"]);newer("100-3")
- assert.deepEqual(Array.from(click("100-3").removed),["100-3"]);assert.deepEqual(keys(),["100-1"])
+ assert.deepEqual(keys(),["100-1","100-2","100-3"]);newer("100-3")
+ assert.deepEqual(Array.from(click("100-3").removed),["100-3"]);assert.deepEqual(keys(),["100-1","100-2"])
 })
 
 // The rewrite of the archive commits the removal: an image copy that cannot
@@ -1250,13 +1233,13 @@ test("a delayed action result belongs to the visit that started it; the archive 
  assert.equal(asked.rowAction.visit,first,"a click from another panel waits for the running action")
  asked.focusProc.running=false;asked.finishFocus(0,0,"invoked")
  assert.deepEqual(asked.completedVisits,[first]);assert.equal(asked.rowAction,null)
- // A delayed opener success: the opened row is removed and only the first visit closes.
+ // A delayed picture launch closes only the first visit and keeps the row.
  const opened=focusService();opened.sourceKind="stock"
  opened.focusNotification({key:"100-1",app:"omarchy-action",preview:"file:///s/images/100-1-preview.png",fileAction:"view-image",revision:SHOWN},true,"",first)
  assert.equal(opened.rowAction.phase,"opening")
  opened.focusProc.running=false;opened.finishFocus(0,0,"original "+SHOWN)
  assert.deepEqual(opened.completedVisits,[first])
- assert.deepEqual(Array.from(opened.openedProc.command),["helper","opened","100-1",SHOWN],"the opened row is removed")
+ assert.equal(opened.openedProc.running,false,"the picture remains in history")
  // A failure names the visit whose panel shows it.
  const failed=focusService()
  failed.focusNotification({key:"100-1",app:"Vivaldi"},false,"",first)

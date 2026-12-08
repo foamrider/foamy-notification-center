@@ -35,7 +35,7 @@ function panelFixture() {
     retry() { saves.push(['retry']) }
   }
   const ctx = vm.createContext({
-    Preferences: P, prefs, store: {}, editingSettings: true,
+    Preferences: P, moduleName: "foamy.notification-center", Plugin: { ServiceRegistry: { popupPreferenceEdited() {}, centerPreferenceEdited() {} } }, prefs, store: {}, editingSettings: true,
     popupGeneration: 0, pendingPopupPreferences: {}, activePopupSave: null,
     peerSaveError: '', peerLastFailed: null,
     popupSettings: {}, popupPending: {}, popupSettingsAvailable: false, popupSettingsLoading: false,

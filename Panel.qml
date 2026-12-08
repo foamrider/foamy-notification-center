@@ -64,6 +64,7 @@ Ui.Panel {
 
   // ----------------------------------------------------------------- settings
 
+  property var supersededCenterSave: null
   FoamyPrefsQueue {
     id: prefs
     bar: root.bar
@@ -71,10 +72,18 @@ Ui.Panel {
     fields: Preferences.centerFields
     settings: root.settings
     onSaved: {
+      root.supersededCenterSave = null
       root.peerSaveError = ""
       root.peerLastFailed = null
     }
     onFailed: function (key, value) {
+      if (prefs.lastFailed && prefs.lastFailed === root.supersededCenterSave) {
+        root.supersededCenterSave = null
+        prefs.dropPending(key)
+        prefs.lastFailed = null
+        prefs.error = ""
+        return
+      }
       root.preferenceFailed("center", key, value)
     }
   }
@@ -223,6 +232,8 @@ Ui.Panel {
     if (scope === "center") {
       peerSaveError = ""
       peerLastFailed = null
+      if (Preferences.valid("center", key, value))
+        Plugin.ServiceRegistry.centerPreferenceEdited(moduleName, key)
       prefs.save(key, value)
       return
     }
@@ -235,6 +246,7 @@ Ui.Panel {
     prefs.lastFailed = null
     peerSaveError = ""
     peerLastFailed = null
+    Plugin.ServiceRegistry.popupPreferenceEdited(root, key)
     popupGeneration++
     var overlay = Object.assign({}, popupPending)
     overlay[key] = value
@@ -247,6 +259,42 @@ Ui.Panel {
     }
     pendingPopupPreferences = queued
     flushPopupPreferences()
+  }
+  Connections {
+    target: Plugin.ServiceRegistry
+    function onCenterPreferenceEdited(moduleName, key) {
+      if (moduleName !== root.moduleName)
+        return
+      if (prefs.lastFailed && prefs.lastFailed.key === key) {
+        prefs.lastFailed = null
+        prefs.error = ""
+      }
+      // finish() publishes the current attempt as lastFailed if the host rejects it.
+      if (prefs.current && prefs.current.key === key)
+        root.supersededCenterSave = prefs.current
+      if (prefs.waiting.length)
+        prefs.waiting = prefs.waiting.filter(item => item.key !== key)
+    }
+    function onPopupPreferenceEdited(panel, key) {
+      if (panel === root)
+        return
+      if (root.peerLastFailed && root.peerLastFailed.key === key) {
+        root.peerLastFailed = null
+        root.peerSaveError = ""
+      }
+      if (root.activePopupSave && root.activePopupSave.key === key)
+        root.activePopupSave.superseded = true
+      if (Object.prototype.hasOwnProperty.call(root.pendingPopupPreferences, key)) {
+        const pending = Object.assign({}, root.pendingPopupPreferences)
+        delete pending[key]
+        root.pendingPopupPreferences = pending
+      }
+      if (Object.prototype.hasOwnProperty.call(root.popupPending, key)) {
+        const overlay = Object.assign({}, root.popupPending)
+        delete overlay[key]
+        root.popupPending = overlay
+      }
+    }
   }
   function flushPopupPreferences() {
     if (activePopupSave !== null || popupSettingsLoading)
@@ -293,23 +341,24 @@ Ui.Panel {
     var done = activePopupSave
     popupGeneration++
     activePopupSave = null
-    if (nextSettings) {
+    if (nextSettings && !done.superseded) {
       popupSettingsAvailable = true
       popupSettings = nextSettings
     }
+    // A newer edit owns this field and its Retry action, even if the first write failed.
     if (!Object.prototype.hasOwnProperty.call(pendingPopupPreferences, done.key)) {
       let overlay = Object.assign({}, popupPending)
       delete overlay[done.key]
       popupPending = overlay
-    }
-    if (!ok) {
-      peerSaveError = error || "Could not save settings. Try again."
-      peerLastFailed = {
-        key: done.key,
-        value: done.value
+      if (!ok && !done.superseded) {
+        peerSaveError = error || "Could not save settings. Try again."
+        peerLastFailed = {
+          key: done.key,
+          value: done.value
+        }
+        console.warn("Foamy Notification Center: settings save failed for popups", done.key)
+        preferenceFailed("popups", done.key, done.value)
       }
-      console.warn("Foamy Notification Center: settings save failed for popups", done.key)
-      preferenceFailed("popups", done.key, done.value)
     }
     Qt.callLater(function () {
       root.flushPopupPreferences()

@@ -212,9 +212,9 @@ launcher, editor or any process they started is running. When all 16 are
 taken, **Edit** moves the oldest session that is no longer active and is
 older than a minute to `recovered-edits/<session>/session/`, unchanged. The
 launcher prefers Omasnap, then Tensaku. With neither editor
-installed, the picture opens in the viewer. Successfully opening a full-size
-picture or focusing the app dismisses only the clicked revision. Viewing a
-cached preview leaves its notification in history.
+installed, the picture opens in the viewer. Opening or editing a picture keeps
+its notification in history so you can try again if the viewer or editor fails
+after launch. Focusing the sending app dismisses only the clicked revision.
 
 You can switch between Omasnap's overlay and window with **W** and keep
 editing. When you press **Save**, Center checks the original's SHA-256
@@ -263,7 +263,7 @@ and explains that it could not confirm the outcome. A click or press belongs
 to the panel visit that made it: a late success closes only that visit, and
 a late error shows only there. A panel opened again since, or the panel on
 another monitor, stays as it is. The archive still changes when the result
-earns it, for example a row removed after its picture opened. While Foamy
+earns it, for example a row removed after the sending app received focus. While Foamy
 changes (`peerChanged store`) or reports that it is not ready, the center
 forgets the buttons it read. A late answer from the replaced Foamy counts for
 nothing, and a press that waited for it no longer blocks the next one. With
