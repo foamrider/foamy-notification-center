@@ -493,23 +493,8 @@ Card animations can be checked with `python3 tests/motion.py` (isolated Qt) or
 `FOAMY_TEST_DESKTOP=1 python3 tests/motion.py --desktop` (Wayland). Both use
 synthetic history.
 
-Stock compatibility can be checked without touching personal history:
-
-```sh
-node --test tests/*.test.js tests/*.test.cjs
-python3 -I -m unittest discover -s tests -p '*_test.py' -v
-bash tests/kit-check.sh
-python3 tests/browser-ui.py
-python3 tests/settings-ui.py
-python3 tests/settings-number.py
-python3 tests/images-ui.py
-python3 tests/panel-ui.py
-python3 tests/action-visits.py
-python3 tests/rtl-rows.py
-python3 tests/scrolling.py
-python3 tests/stock-runtime.py
-python3 tests/stock-runtime.py --custom
-```
+Run `tests/validate.sh` with a foamy-kit checkout. [tests/suite.sh](tests/suite.sh)
+lists the stock and Foamy service tests.
 
 These checks use a private D-Bus session and temporary home directory. The
 store and favicon tests run the helper as a process: `FOAMY_HELPER` (a JSON

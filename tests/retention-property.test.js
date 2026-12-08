@@ -33,6 +33,53 @@ for (const seed of [7, 42, 1337, 2024, 99]) {
     let clearedThrough = 0
     let id = 0, archived = new Map()
     const write = key => { const s = sources.get(key); fs.writeFileSync(s.file, JSON.stringify({ timestamp: s.ts, originalId: Number(key.split('-')[1]), app: 'P', summary: s.summary })) }
+    const rank = key => ({ key, ts: sources.get(key).ts })
+    function recordPruned(before, max, cutoff) {
+      // Rows that left without a dismissal were pruned by retention; a new row
+      // ranked at or below the watermark (the highest pruned rank) counts as
+      // already pruned (I4 admits only rows ranked above it).
+      const watermark = () => [...pruned].map(rank).reduce((top, r) => !top || rankLe(top, r) ? r : top, null)
+      for (const key of sources.keys()) {
+        if (removed.has(key) || pruned.has(key) || archived.has(key)) continue
+        // Too old for this sync's age limit and never archived: not pruned, may enter later.
+        if (!before.has(key) && (sources.get(key).ts < cutoff || sources.get(key).ts <= clearedThrough)) continue
+        const wm = watermark()
+        if (before.has(key) || archived.size >= max || (wm && rankLe(rank(key), wm))) pruned.add(key)
+      }
+    }
+    function checkSync(step) {
+      // Mostly a roomy count limit, so the age limit and tombstones (not count pruning) decide.
+      const max = random() < 0.25 ? 2 + Math.floor(random() * 4) : 50, days = random() < 0.4 ? 1 : 30
+      const cutoff = Date.now() - days * DAY
+      const before = new Set(archived.keys())
+      run({ NC_MAX_ITEMS: String(max), NC_KEEP_DAYS: String(days) }, 'sync')
+      archived = new Map(run({ NC_KEEP_DAYS: String(days) }, 'list', '1000').map(row => [row.key, row]))
+      // I1: removed stays removed.
+      for (const key of [...removed, ...pruned]) assert.ok(!archived.has(key), `step ${step}: ${key} came back`)
+      for (const [key, v] of sources) if (v.ts <= clearedThrough) assert.ok(!archived.has(key), `step ${step}: ${key} is behind the clear line`)
+      // I2: rows still archived carry their source's latest content.
+      for (const [key, row] of archived) assert.equal(row.summary, sources.get(key).summary, `step ${step}: ${key} missed an update`)
+      // I3: within the limit; everything kept outranks everything pruned.
+      assert.ok(archived.size <= max, `step ${step}: ${archived.size} > ${max}`)
+      recordPruned(before, max, cutoff)
+      for (const p of pruned) for (const a of archived.keys()) assert.ok(!rankLe(rank(a), rank(p)), `step ${step}: ${a} ranks below pruned ${p}`)
+      // I4: with room to spare, every eligible source row is archived.
+      if (archived.size >= max) return
+      for (const [key, row] of sources) {
+        if (!removed.has(key) && !pruned.has(key) && row.ts >= cutoff && row.ts > clearedThrough)
+          assert.ok(archived.has(key), `step ${step}: ${key} never entered`)
+      }
+    }
+    function dismissRow() {
+      // Dismiss an archived row, or a source row before its first ingestion.
+      // Often the newest of the old (two-day) rows: the case an age-only tombstone rule gets wrong.
+      const old = [...archived.keys()].filter(k => sources.get(k).ts < Date.now() - DAY).sort((a, b) => sources.get(a).ts - sources.get(b).ts)
+      const key = old.length && random() < 0.5 ? old[old.length - 1]
+        : random() < 0.7 && archived.size ? pick([...archived.keys()]) : pick([...sources.keys()])
+      run({}, 'remove', key)
+      removed.add(key)
+    }
+
     for (let step = 0; step < 70; step++) {
       const op = random()
       if (op < 0.35 || sources.size < 3) {
@@ -61,43 +108,9 @@ for (const seed of [7, 42, 1337, 2024, 99]) {
         for (const [key, v] of sources) if (v.ts <= cut) removed.add(key)
         archived = new Map(run({}, 'list', '1000').map(row => [row.key, row]))
       } else if (op < 0.78) {
-        // Dismiss an archived row, or a source row before its first ingestion.
-        // Often the newest of the old (two-day) rows: the case an age-only tombstone rule gets wrong.
-        const old = [...archived.keys()].filter(k => sources.get(k).ts < Date.now() - DAY).sort((a, b) => sources.get(a).ts - sources.get(b).ts)
-        const key = old.length && random() < 0.5 ? old[old.length - 1]
-          : random() < 0.7 && archived.size ? pick([...archived.keys()]) : pick([...sources.keys()])
-        run({}, 'remove', key)
-        removed.add(key)
+        dismissRow()
       } else {
-        // Mostly a roomy count limit, so the age limit and tombstones (not count pruning) decide.
-        const max = random() < 0.25 ? 2 + Math.floor(random() * 4) : 50, days = random() < 0.4 ? 1 : 30
-        const cutoff = Date.now() - days * DAY
-        const before = new Set(archived.keys())
-        run({ NC_MAX_ITEMS: String(max), NC_KEEP_DAYS: String(days) }, 'sync')
-        archived = new Map(run({ NC_KEEP_DAYS: String(days) }, 'list', '1000').map(row => [row.key, row]))
-        const rank = key => ({ key, ts: sources.get(key).ts })
-        // I1: removed stays removed.
-        for (const key of [...removed, ...pruned]) assert.ok(!archived.has(key), `step ${step}: ${key} came back`)
-        for (const [key, v] of sources) if (v.ts <= clearedThrough) assert.ok(!archived.has(key), `step ${step}: ${key} is behind the clear line`)
-        // I2: rows still archived carry their source's latest content.
-        for (const [key, row] of archived) assert.equal(row.summary, sources.get(key).summary, `step ${step}: ${key} missed an update`)
-        // I3: within the limit; everything kept outranks everything pruned.
-        assert.ok(archived.size <= max, `step ${step}: ${archived.size} > ${max}`)
-        // Rows that left without a dismissal were pruned by retention; a new row
-        // ranked at or below the watermark (the highest pruned rank) counts as
-        // already pruned (I4 admits only rows ranked above it).
-        const watermark = () => [...pruned].map(rank).reduce((top, r) => !top || rankLe(top, r) ? r : top, null)
-        for (const key of sources.keys()) {
-          if (removed.has(key) || pruned.has(key) || archived.has(key)) continue
-          // Too old for this sync's age limit and never archived: not pruned, may enter later.
-          if (!before.has(key) && (sources.get(key).ts < cutoff || sources.get(key).ts <= clearedThrough)) continue
-          const wm = watermark()
-          if (before.has(key) || archived.size >= max || (wm && rankLe(rank(key), wm))) pruned.add(key)
-        }
-        for (const p of pruned) for (const a of archived.keys()) assert.ok(!rankLe(rank(a), rank(p)), `step ${step}: ${a} ranks below pruned ${p}`)
-        // I4: with room to spare, every eligible source row is archived.
-        if (archived.size < max) for (const key of sources.keys())
-          if (!removed.has(key) && !pruned.has(key) && sources.get(key).ts >= cutoff && sources.get(key).ts > clearedThrough) assert.ok(archived.has(key), `step ${step}: ${key} never entered`)
+        checkSync(step)
       }
     }
   })

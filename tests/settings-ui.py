@@ -29,7 +29,7 @@ import harness  # noqa: E402  (foamy-kit's preview/harness.py)
 
 PLUGIN = Path(__file__).resolve().parents[1]
 # Test functions in SHELL; QtTest's pass count also includes its initTestCase.
-CASES = 12
+CASES = 17
 
 SHELL = r"""pragma ComponentBehavior: Bound
 import QtQuick
@@ -49,6 +49,11 @@ ShellRoot {
   FileView { id: language; path: Quickshell.env("OMARCHY_LANGUAGE_FILE") }
   property var config: ({})
   property bool failSave: false
+  // Hold the peer's configuration reload independently of its write result.
+  property var heldPopupSettings: null
+  property string popupReadError: ""
+  property string popupWriteError: ""
+  property int heldPopupReads: 0
   property bool dnd: false
   property int snoozedMinutes: 0
   property bool foamySourceEnabled: false
@@ -102,12 +107,22 @@ ShellRoot {
       PluginPreferences.popupFields.forEach(function(field) {
         values[field.key] = PluginPreferences.value("popups", stored, field.key)
       })
-      return JSON.stringify({settings: values, error: "", saving: false, saveError: "", settingsPersistenceError: root.persistenceStatus})
+      if (root.heldPopupSettings !== null) {
+        Object.assign(values, root.heldPopupSettings)
+        root.heldPopupReads++
+      }
+      return JSON.stringify({settings: values, error: root.popupReadError, saving: false, saveError: root.popupWriteError,
+                             settingsPersistenceError: root.persistenceStatus})
     }
     function setPreference(key: string, valueJson: string): string {
       var value
       try { value = JSON.parse(String(valueJson).trim()) } catch (e) { return "error: invalid value" }
       if (!entry() || !PluginPreferences.valid("popups", key, value)) return "error: invalid value"
+      if (root.heldPopupSettings !== null) {
+        // Deliver the change before the caller receives its acknowledgment.
+        store.peerPreferencesChanged()
+        return "saving"
+      }
       var next = JSON.parse(configFile.text())
       next.plugins.filter(function(p) { return p.id === "foamy.notifications" })[0][key] = value
       configFile.setText(JSON.stringify(next))
@@ -116,7 +131,7 @@ ShellRoot {
       return "saving"
     }
   }
-  // The real save runs a helper process, so the poke comes after "saving" is read.
+  // The peer also signals when its save timer ends, after the acknowledgment.
   Timer { id: peerSaved; interval: 150; onTriggered: store.peerPreferencesChanged() }
   // Model the host's widget endpoint.
   IpcHandler {
@@ -449,6 +464,103 @@ ShellRoot {
         panel.savePreference("popups", "normalTimeoutSec", 15)
         tryVerify(function() { return duration.text === "15" }, roundTrip)
         } catch (error) { console.log("SETTINGS_FAILURE errors", error.message, error.stack); throw error }
+      }
+      // The peer may already report groupDuplicates=true while its legacy
+      // browserGrouping=none still makes the effective setting false.
+      function editHeldGrouping() {
+        settle()
+        root.heldPopupSettings = {groupDuplicates: true, browserGrouping: "none"}
+        panel.openSettings()
+        settle()
+        var toggle = shown("popups-groupDuplicates")
+        compare(toggle.checked, false)
+        var reads = root.heldPopupReads
+        toggle.clicked()
+        tryVerify(function() { return root.heldPopupReads > reads }, roundTrip, "the peer answered the save readback")
+        return toggle
+      }
+      function test_04_popup_delayed_reload() {
+        try {
+          var toggle = editHeldGrouping()
+          verify(toggle.checked && panel.saving, "an old idle readback must keep the edit pending")
+          // Leaving Settings stops its ordinary refreshes. The active save
+          // must still consume the later normalized readback and finish.
+          panel.closeSettings()
+          root.heldPopupSettings = {groupDuplicates: true, browserGrouping: "browser"}
+          store.peerPreferencesChanged()
+          tryCompare(panel, "saving", false, roundTrip)
+          compare(panel.popupSettings.groupDuplicates, true, "the pending write confirmed the later value")
+          compare(panel.settingsError, "")
+        } catch (error) { console.log("SETTINGS_FAILURE delayed popup reload", error.stack); throw error }
+        finally { root.heldPopupSettings = null }
+      }
+      function test_04_popup_change_during_readback() {
+        // Signal from inside the peer's endpoint, after it captured the
+        // matching value and before the panel can receive that snapshot.
+        var reads = 0
+        function changeDuringRead() {
+          reads++
+          if (reads === 1) {
+            root.heldPopupSettings = {groupDuplicates: false}
+            store.peerPreferencesChanged()
+          }
+        }
+        try {
+          editHeldGrouping()
+          panel.closeSettings()
+          root.heldPopupSettings = {groupDuplicates: true, browserGrouping: "browser"}
+          root.heldPopupReadsChanged.connect(changeDuringRead)
+          try {
+            store.peerPreferencesChanged()
+            tryCompare(panel, "saving", false, 7000)
+            compare(panel.settingsError, "Could not save settings. Try again.", "the older match cannot confirm the edit")
+            compare(reads, 2, "one fresh read followed the superseded read")
+            verify(panel.canRetrySettings)
+          } finally { root.heldPopupReadsChanged.disconnect(changeDuringRead) }
+        } catch (error) { console.log("SETTINGS_FAILURE superseded read", panel.settingsError, error.stack); throw error }
+        finally { root.heldPopupSettings = null }
+      }
+      function test_04_popup_readback_expires() {
+        try {
+          var toggle = editHeldGrouping()
+          tryCompare(panel, "saving", false, 7000, "the unconfirmed write has a bounded deadline")
+          compare(panel.settingsError, "Could not save settings. Try again.", "an unconfirmed write must fail")
+          verify(panel.canRetrySettings)
+          compare(toggle.checked, false, "the field restores its stored value")
+          root.heldPopupSettings = null
+          panel.retrySettingsSave()
+          tryVerify(function() { return !panel.saving && panel.popupSettings.groupDuplicates === true
+                                        && root.config.plugins[0].groupDuplicates === true }, roundTrip, "Retry saved the same edit")
+          compare(panel.settingsError, "")
+        } catch (error) { console.log("SETTINGS_FAILURE expired popup save", error.stack); throw error }
+        finally { root.heldPopupSettings = null }
+      }
+      function test_04_popup_stale_readback() {
+        try {
+          editHeldGrouping()
+          root.heldPopupSettings = {groupDuplicates: true, browserGrouping: "browser"}
+          root.popupReadError = "Cannot read notification settings; using last valid settings"
+          store.peerPreferencesChanged()
+          tryCompare(panel, "saving", false, roundTrip)
+          compare(panel.settingsError, "Could not save settings. Try again.", "cached settings cannot confirm a write")
+          verify(panel.canRetrySettings)
+        } finally {
+          root.popupReadError = ""
+          root.heldPopupSettings = null
+        }
+      }
+      function test_04_popup_write_error() {
+        try {
+          root.popupWriteError = "Omarchy cannot save plugin settings"
+          editHeldGrouping()
+          tryCompare(panel, "saving", false, roundTrip)
+          compare(control("settingsErrorText").text, root.popupWriteError, "the peer's write error reaches the settings page")
+          verify(panel.canRetrySettings)
+        } catch (error) { console.log("SETTINGS_FAILURE popup write error", error.stack); throw error }
+        finally {
+          root.heldPopupSettings = null
+          root.popupWriteError = ""
+        }
       }
       function test_05_disabled_service_and_scroll_focus() {
         try {

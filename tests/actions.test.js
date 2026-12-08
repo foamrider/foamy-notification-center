@@ -691,6 +691,43 @@ function pictureStore(temp,store=path.join(temp,"a store"),named=path.join(store
   } }
 }
 
+async function checkEditorLifetime(temp, bin, helper, store, rev) {
+ // A long-lived editor must not hold the center's process or output pipes
+ // open: spawnSync returns only after the launcher exited and its stdout and
+ // stderr closed, so a launcher that waits for the editor hits the timeout.
+ const pidFile=path.join(temp,"editor.pid")
+ // The stub renames a finished file into place, so the test never reads a
+ // half-written pid. An empty pid would read as 0, and kill(0) signals the
+ // test's own process group.
+ fs.writeFileSync(path.join(bin,"omasnap"),'#!/bin/bash\nprintf "%s" "$$" > "$PIDFILE.tmp" && /usr/bin/mv "$PIDFILE.tmp" "$PIDFILE"\nexec sleep 30\n',{mode:0o755})
+ const deadline=Date.now()+2000
+ const editorPid=()=>{
+  const pid=Number(fs.readFileSync(pidFile,"utf8"))
+  assert.ok(Number.isInteger(pid)&&pid>1,`the editor wrote an invalid pid ${pid}`)
+  return pid
+ }
+ try {
+  const result=spawnSync("/usr/bin/bash",[helper,"edit-screenshot","100-1",rev],{env:{...process.env,HOME:temp,PATH:bin,PIDFILE:pidFile,NC_STORE:store},encoding:"utf8",timeout:5000,detached:true})
+  assert.equal(result.error,undefined);assert.equal(result.signal,null);assert.equal(result.status,0,result.stderr)
+  // The editor still runs in its own session: killing the timed launcher's
+  // process group (`timeout --kill-after=1s 5s`) must not kill the opened viewer.
+  while(!fs.existsSync(pidFile)&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20))
+  assert.ok(fs.existsSync(pidFile),"the editor never started")
+  try { process.kill(-result.pid,"SIGKILL") } catch(error) { if(error.code!=="ESRCH") throw error }
+  await new Promise(resolve=>setTimeout(resolve,30))
+  process.kill(editorPid(),0)
+ } finally {
+  // Stop the stub editor before the temporary directory goes, also when an
+  // assertion failed.
+  while(!fs.existsSync(pidFile)&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20))
+  // Never kill(0) here: a pid that is not valid already failed the test
+  // above. An editor that already ended is fine; any other error is logged,
+  // since a throw here would hide the assertion that failed.
+  const pid=fs.existsSync(pidFile)?Number(fs.readFileSync(pidFile,"utf8")):0
+  if(Number.isInteger(pid)&&pid>1) try { process.kill(pid,"SIGKILL") } catch(error) { if(error.code!=="ESRCH") console.error("could not stop the stub editor:",error) }
+ }
+}
+
 test("the opener gives programs private snapshots, selects a cached preview for changed originals, and takes no path", async t => {
  // Canonical, as the helper names an original.
  const temp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"notification-image-open-")))
@@ -851,40 +888,7 @@ test("the opener gives programs private snapshots, selects a cached preview for 
  const unavailable=path.join(temp,"unavailable");fs.mkdirSync(unavailable)
  fs.symlinkSync("/usr/bin/jq",path.join(unavailable,"jq"))
  assert.equal(click("edit-screenshot","100-1",{PATH:unavailable}).status,127)
- // A long-lived editor must not hold the center's process or output pipes
- // open: spawnSync returns only after the launcher exited and its stdout and
- // stderr closed, so a launcher that waits for the editor hits the timeout.
- const pidFile=path.join(temp,"editor.pid")
- // The stub renames a finished file into place, so the test never reads a
- // half-written pid. An empty pid would read as 0, and kill(0) signals the
- // test's own process group.
- fs.writeFileSync(path.join(bin,"omasnap"),'#!/bin/bash\nprintf "%s" "$$" > "$PIDFILE.tmp" && /usr/bin/mv "$PIDFILE.tmp" "$PIDFILE"\nexec sleep 30\n',{mode:0o755})
- const deadline=Date.now()+2000
- const editorPid=()=>{
-  const pid=Number(fs.readFileSync(pidFile,"utf8"))
-  assert.ok(Number.isInteger(pid)&&pid>1,`the editor wrote an invalid pid ${pid}`)
-  return pid
- }
- try {
-  const result=spawnSync("/usr/bin/bash",[helper,"edit-screenshot","100-1",rev],{env:{...process.env,HOME:temp,PATH:bin,PIDFILE:pidFile,NC_STORE:store},encoding:"utf8",timeout:5000,detached:true})
-  assert.equal(result.error,undefined);assert.equal(result.signal,null);assert.equal(result.status,0,result.stderr)
-  // The editor still runs in its own session: killing the timed launcher's
-  // process group (`timeout --kill-after=1s 5s`) must not kill the opened viewer.
-  while(!fs.existsSync(pidFile)&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20))
-  assert.ok(fs.existsSync(pidFile),"the editor never started")
-  try { process.kill(-result.pid,"SIGKILL") } catch(error) { if(error.code!=="ESRCH") throw error }
-  await new Promise(resolve=>setTimeout(resolve,30))
-  process.kill(editorPid(),0)
- } finally {
-  // Stop the stub editor before the temporary directory goes, also when an
-  // assertion failed.
-  while(!fs.existsSync(pidFile)&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20))
-  // Never kill(0) here: a pid that is not valid already failed the test
-  // above. An editor that already ended is fine; any other error is logged,
-  // since a throw here would hide the assertion that failed.
-  const pid=fs.existsSync(pidFile)?Number(fs.readFileSync(pidFile,"utf8")):0
-  if(Number.isInteger(pid)&&pid>1) try { process.kill(pid,"SIGKILL") } catch(error) { if(error.code!=="ESRCH") console.error("could not stop the stub editor:",error) }
- }
+ await checkEditorLifetime(temp,bin,helper,store,rev)
 })
 
 // A click reads the archive one bounded line at a time: an archive far

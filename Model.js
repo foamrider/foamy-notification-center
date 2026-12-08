@@ -95,6 +95,19 @@ function cleanGlyph(raw) {
   return s.slice(0, end)
 }
 
+function addGroupEntry(group, entry, host) {
+  // A browser-wide stack with several websites has no single website favicon.
+  if (group.hostname !== host) { group.hostname = ""; group.iconEntry = null }
+  // Archived image fields can be avatars; only appIcon identifies the app.
+  if (!group.appIcon && entry.appIcon) group.appIcon = String(entry.appIcon)
+  if (!group.glyph && entry.glyph) {
+    var glyph = cleanGlyph(entry.glyph)
+    if (glyph) group.glyph = glyph
+  }
+  group.critical = group.critical || Number(entry.urgency) === CRITICAL_URGENCY
+  group.entries.push(entry)
+}
+
 function groupsFor(entries, browserGrouping, identity) {
   identity = identity || DefaultIdentity
   browserGrouping = ["browser", "hostname", "none"].indexOf(browserGrouping) >= 0 ? browserGrouping : "browser"
@@ -123,16 +136,7 @@ function groupsFor(entries, browserGrouping, identity) {
       byApp[key] = group
       groups.push(group)
     }
-    // A browser-wide stack with several websites has no single website favicon.
-    if (group.hostname !== host) { group.hostname = ""; group.iconEntry = null }
-    // Archived image fields can be avatars; only appIcon identifies the app.
-    if (!group.appIcon && entry.appIcon) group.appIcon = String(entry.appIcon)
-    if (!group.glyph && entry.glyph) {
-      var glyph = cleanGlyph(entry.glyph)
-      if (glyph) group.glyph = glyph
-    }
-    group.critical = group.critical || Number(entry.urgency) === CRITICAL_URGENCY
-    group.entries.push(entry)
+    addGroupEntry(group, entry, host)
   }
   return groups
 }

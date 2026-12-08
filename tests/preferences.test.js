@@ -15,7 +15,7 @@ test('units are their own field, never part of a label', () => {
   assert.equal(P.field('center','maxItems').step, 50)
   for (const f of [...P.centerFields, ...P.popupFields]) assert.doesNotMatch(f.label, /\(/, f.key)
 })
-test('center saves delegate to FoamyPrefsQueue; popup saves go to Foamy with a generation counter that rejects stale replies', () => {
+function panelFixture() {
   const fs = require('node:fs'), vm = require('node:vm')
   const panel = fs.readFileSync(require('node:path').join(__dirname, '../Panel.qml'), 'utf8')
   const take = head => { const start = panel.indexOf(head); assert.ok(start >= 0, head); const indent = head.match(/^ */)[0]; return panel.slice(start, panel.indexOf('\n' + indent + '}', start) + indent.length + 2) }
@@ -36,7 +36,7 @@ test('center saves delegate to FoamyPrefsQueue; popup saves go to Foamy with a g
   }
   const ctx = vm.createContext({
     Preferences: P, prefs, store: {}, editingSettings: true,
-    popupGeneration: 0, pendingPopupPreferences: {}, activePopupSave: null, awaitingPeerSave: false,
+    popupGeneration: 0, pendingPopupPreferences: {}, activePopupSave: null,
     peerSaveError: '', peerLastFailed: null,
     popupSettings: {}, popupPending: {}, popupSettingsAvailable: false, popupSettingsLoading: false,
     tr: s => s, console: { warn() {} }, JSON, Object, String, Error,
@@ -45,7 +45,7 @@ test('center saves delegate to FoamyPrefsQueue; popup saves go to Foamy with a g
   })
   ctx.root = ctx
   Object.defineProperty(ctx, 'settingsError', { get() { return prefs.error || ctx.peerSaveError } })
-  for (const name of ['savePreference', 'flushPopupPreferences', 'finishPopupPreference', 'parsePopupPreferences', 'applyPopupPreferences', 'reloadPopupPreferences'])
+  for (const name of ['savePreference', 'flushPopupPreferences', 'checkPopupSave', 'finishPopupPreference', 'parsePopupPreferences', 'applyPopupPreferences', 'reloadPopupPreferences'])
     vm.runInContext(take(`  function ${name}(`), ctx)
   vm.runInContext(take('    function onPeerPreferencesChanged() {'), ctx)
   const drain = () => { while (later.length) later.shift()() }
@@ -54,6 +54,11 @@ test('center saves delegate to FoamyPrefsQueue; popup saves go to Foamy with a g
     ...extra
   })
 
+  return { ctx, saves, calls, failed, drain, popupReply }
+}
+
+test('center saves delegate to FoamyPrefsQueue; popup saves go to Foamy with a generation counter that rejects stale replies', () => {
+  const { ctx, saves, calls, failed, drain, popupReply } = panelFixture()
   // Center saves go straight to FoamyPrefsQueue; invalid values report failure for saveFailed().
   ctx.savePreference('center', 'keepDays', 31)
   assert.deepEqual(saves, [['keepDays', 31]])
@@ -76,7 +81,6 @@ test('center saves delegate to FoamyPrefsQueue; popup saves go to Foamy with a g
   assert.deepEqual(calls.at(-1).args, ['compact', ' false'])
   const firstSaveGen = ctx.activePopupSave.gen
   calls.at(-1).done(true, 'saving\n')
-  assert.equal(ctx.awaitingPeerSave, true)
 
   // Queued popup edits while one is in flight collapse per key.
   ctx.savePreference('popups', 'normalTimeoutSec', 10)
@@ -87,16 +91,22 @@ test('center saves delegate to FoamyPrefsQueue; popup saves go to Foamy with a g
   // the late reply for firstSaveGen must be ignored and must not finish the second save.
   ctx.onPeerPreferencesChanged()
   const staleSavePoll = calls.at(-1).done
+  ctx.onPeerPreferencesChanged()
   ctx.finishPopupPreference(firstSaveGen, false, null)
   assert.deepEqual(failed.pop(), ['popups', 'compact', false])
   drain()
   // Second save (normalTimeoutSec=15) is now active with a newer generation.
   assert.equal(ctx.activePopupSave.key, 'normalTimeoutSec')
   assert.equal(ctx.activePopupSave.value, 15)
+  const nextWrite = calls.at(-1)
   staleSavePoll(true, popupReply({ compact: false }))
+  assert.equal(calls.at(-1), nextWrite, 'a timed-out read must discard its queued check')
   assert.equal(ctx.activePopupSave.key, 'normalTimeoutSec', 'late reply from timed-out save ignored')
-  calls.at(-1).done(true, 'saving')
+  const acknowledge = calls.at(-1).done
   ctx.onPeerPreferencesChanged()
+  acknowledge(true, 'saving')
+  assert.throws(() => acknowledge(true, 'saving'), /Popup save acknowledgment while /)
+  assert.equal(calls.at(-1).method, 'preferences', 'an early change still checks the saved value')
   calls.at(-1).done(true, popupReply({ normalTimeoutSec: 15 }))
   assert.equal(ctx.activePopupSave, null)
   assert.equal(ctx.popupSettings.normalTimeoutSec, 15)
@@ -110,6 +120,37 @@ test('center saves delegate to FoamyPrefsQueue; popup saves go to Foamy with a g
   assert.equal(ctx.settingsError, 'Invalid setting.')
   assert.deepEqual(failed.pop(), ['popups', 'normalTimeoutSec', 0])
 })
+for (const newerFirst of [false, true]) {
+  test(`a superseded matching read cannot confirm a popup save (newer reply released first: ${newerFirst})`, () => {
+    const { ctx, calls, popupReply } = panelFixture()
+    ctx.savePreference('popups', 'normalTimeoutSec', 15)
+    calls.shift().done(true, 'saving')
+    ctx.onPeerPreferencesChanged()
+    const older = calls.shift()
+    ctx.onPeerPreferencesChanged()
+
+    // Deliver any overlapping read in the chosen order. A serialized peer
+    // starts its fresh read only after the old callback returns.
+    const releaseNewer = () => calls.shift().done(true, popupReply({ normalTimeoutSec: 8 }))
+    const newerAlreadyReleased = newerFirst && calls.length > 0
+    if (newerAlreadyReleased) releaseNewer()
+    older.done(true, popupReply({ normalTimeoutSec: 15 }))
+    if (!newerAlreadyReleased) releaseNewer()
+    assert.equal(ctx.popupPending.normalTimeoutSec, 15, 'the newer mismatch keeps the edit pending')
+
+    ctx.onPeerPreferencesChanged()
+    for (let i = 0; i < 32; i++) ctx.onPeerPreferencesChanged()
+    assert.equal(calls.length, 1, 'a burst shares the outstanding preferences read')
+    calls.shift().done(false, '')
+    assert.equal(calls.length, 1, 'a change during the read requests one fresh result')
+    assert.equal(ctx.settingsError, '', 'a superseded failure cannot roll back the edit')
+    calls.shift().done(true, popupReply({ normalTimeoutSec: 15 }))
+    assert.equal(ctx.popupSettings.normalTimeoutSec, 15, 'the fresh matching result confirms the save')
+    assert.equal(ctx.activePopupSave, null)
+    assert.equal(calls.length, 0)
+  })
+}
+
 test('the manifest declares exactly the settings the panel reads, and its defaults agree', () => {
   const bar = require('../manifest.json').barWidget
   // The keys Panel.qml reads with setting() or prefs.value(); a key the panel dropped fails here.
