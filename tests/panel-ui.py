@@ -71,7 +71,6 @@ ShellRoot {
     signal entriesReset
     signal browserIconsUpdated
     signal peerPreferencesChanged
-    signal actionApprovalPending(var visit)
     signal focusCompleted(var visit)
     property var entries: []
     property int unread: 0
@@ -104,8 +103,10 @@ ShellRoot {
     property int pages: 0
     property int dndToggles: 0
     function refreshLiveActions() {}
+    property var senderCalls: []
     property int actionIndex: -1
-    function pressAction(row, index, visit) {
+    function pressAction(row, index, visit, live) {
+      if (live) senderCalls = senderCalls.concat([[row.key, index, live.revision]])
       actionIndex = index
       screenshotTarget = {key: row.key, revision: row.revision, visit: visit}
       reportScreenshotError("")
@@ -113,12 +114,6 @@ ShellRoot {
     function reportScreenshotError(message) {
       lastActionFeedback = Object.assign({message: message}, screenshotTarget)
     }
-    // Foamy's always-allowed commands (Service.qml): none from this stand-in.
-    property bool foamyApproves: false
-    property var approvedCommands: ({ state: "loading", commands: [] })
-    property string approvalsError: ""
-    function refreshApprovedCommands() {}
-    function removeApprovedCommand(argv) {}
     function faviconSource(row) { return "" }
     function warmBrowserIcons(rows) {}
     function markSeen() {}
@@ -132,10 +127,8 @@ ShellRoot {
     function clearAll() {}
     function toggleDnd() { dndToggles++ }
     function snoozeAll(minutes) {}
-    property bool promptOpen: false
-    function focusNotification(row, useDefault, intent, visit) {
-      promptOpen = true
-      actionApprovalPending(visit)
+    function focusNotification(row, useDefault, intent, visit, live) {
+      senderCalls = senderCalls.concat([[row.key, "default", live ? live.revision : ""]])
     }
     // A new list read: the service replaces `entries` and resets the view.
     function show(rows) { entries = rows; entriesReset() }
@@ -302,35 +295,6 @@ ShellRoot {
         same(store.dndToggles, 1, "a left click does not toggle silence")
       }
 
-      function test_approval_hint_belongs_to_one_visit() {
-        store.show(shell.entries(2, true))
-        openPanel()
-        var oldVisit = panel.actionVisit
-        closePanel()
-        openPanel()
-        var line = findChild(panel.view, "notificationError")
-        store.actionApprovalPending(oldVisit)
-        same(line.visible, false, "a late reply stays out of the new visit")
-        panel.startSearch()
-        panel.search.text = "Message"
-        store.entriesQuery = "Message"
-        store.show(shell.entries(2, true))
-        panel.keyCatcher.forceActiveFocus()
-        panel.moveCursor(0, 1)
-        panel.moveCursor(0, 1)
-        var cursor = panel.cursorIndex
-        var key = panel.rows[cursor].entry.key
-        keyClick(Qt.Key_Return)
-        waitUntil(function() { return store.promptOpen }, "Enter opens the peer approval")
-        check(line.visible && line.text.indexOf("Notifications") >= 0, "the hint directs the user to Notifications")
-        check(line.Accessible.role !== Accessible.AlertMessage, "an approval check is ordinary guidance")
-        store.promptOpen = false  // The peer cancels without replying to the Center.
-        waitUntil(function() { return !line.visible }, "guidance clears even when Cancel sends no reply")
-        same(panel.search.text, "Message", "Cancel keeps the search")
-        same(panel.rows[panel.cursorIndex].entry.key, key, "Cancel keeps the selected row")
-        check(panel.opened, "the hint never closes the panel")
-      }
-
       function test_ipc_target_opens_and_closes() {
         // Users bind keys to `foamy.notification-center toggle`; the host's
         // registry answers omarchy-shell calls from the same handler.
@@ -340,6 +304,31 @@ ShellRoot {
         waitUntil(function() { return panel.opened }, "toggle opens the panel")
         IpcRegistry.call("foamy.notification-center", "close", [])
         waitUntil(function() { return !panel.opened }, "close closes it")
+      }
+
+      function test_sender_keyboard_actions_follow_rendered_owner() {
+        const [row] = shell.entries(1, true)
+        row.actionRevision = "first"
+        store.liveActions = ({[row.key]: {revision: "second", labels: ["Reply"]}})
+        store.show([row])
+        openPanel()
+        waitUntil(() => rowItem(1) !== null, "the archive row is rendered")
+        panel.keyCatcher.forceActiveFocus()
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Down)
+        store.senderCalls = []
+        keyClick(Qt.Key_1)
+        keyClick(Qt.Key_Return)
+        same(JSON.stringify(store.senderCalls), JSON.stringify([[row.key, "default", ""]]),
+             "a mismatched snapshot offers only an archive probe")
+        store.show([Object.assign({}, row, {actionRevision: "second"})])
+        waitUntil(() => shows("1  Reply"), "the rendered row now owns the numbered button")
+        keyClick(Qt.Key_1)
+        store.liveActions = ({[row.key]: {revision: "second", labels: []}})
+        keyClick(Qt.Key_Return)
+        same(JSON.stringify(store.senderCalls.slice(1)), JSON.stringify([[row.key, 0, "second"], [row.key, "default", "second"]]),
+             "number and Enter use the rendered button and default-only owner")
+        store.liveActions = ({})
       }
 
       function test_saved_screenshot_actions() {
@@ -439,9 +428,9 @@ ShellRoot {
       // it reads at 4.5:1 on every fill it crosses, in the run's dim red and
       // in the light run, where the raw red fails on some of them.
       function test_critical_edge_reads_on_each_fill() {
-        store.liveActions = ({"2000000-0": ["Join", "Later"]})
+        store.liveActions = ({"2000000-0": {revision: "calendar-1", labels: ["Join", "Later"]}})
         store.show([
-          {key: "2000000-0", timestamp: 1793350800000, app: "Calendar", appIcon: "", summary: "Team sync", body: "Starts in 10 minutes", urgency: 2},
+          {key: "2000000-0", actionRevision: "calendar-1", timestamp: 1793350800000, app: "Calendar", appIcon: "", summary: "Team sync", body: "Starts in 10 minutes", urgency: 2},
           {key: "1999999-1", timestamp: 1793350740000, app: "Calendar", appIcon: "", summary: "Lunch", body: "Starts at noon", urgency: 1}
         ])
         openPanel()

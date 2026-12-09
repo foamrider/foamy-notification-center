@@ -17,17 +17,7 @@ Column {
   property bool loading: false
   // The enclosing FoamySettingsPage, to keep focused fields visible.
   property Item page: null
-  // Foamy Notifications' always-allowed commands (Service.approvedCommands):
-  // shown only when Foamy runs commands after its own approval prompt.
-  // Remove only: nothing here can add one.
-  property bool approvalsAvailable: false
-  property var approvals: ({
-      state: "loading",
-      commands: []
-    })
-  property string approvalsError: ""
   signal save(string scope, string key, var value)
-  signal removeApproval(var argv)
   // The panel reports a save that failed (Panel.finishPreference(false)),
   // with the value it could not save.
   signal saveFailed(string scope, string key, var value)
@@ -161,97 +151,6 @@ Column {
               }
             }
           }
-        }
-      }
-    }
-  }
-
-  FoamySettingsSection {
-    id: approvalSection
-    objectName: "approved-commands"
-    visible: root.approvalsAvailable
-    width: root.width
-    title: FoamyI18n.t("Always-allowed commands")
-    description: FoamyI18n.t("Commands a notification may run when you click it, without asking. Remove one to be asked again.")
-
-    Text {
-      objectName: "approved-commands-status"
-      width: parent.width
-      // "unreadable": Foamy Notifications rejected its file and allows no
-      // command. "failed": this page could not read the list, which says
-      // nothing about what Foamy allows.
-      readonly property string message: root.approvals.state === "loading" ? "Reading the always-allowed commands…" : root.approvals.state === "unreadable" ? "The list of always-allowed commands could not be read, so none are allowed." : root.approvals.state === "failed" ? "Couldn't get the always-allowed commands from Foamy Notifications." : root.approvals.commands.length === 0 ? "No commands are always allowed" : ""
-      readonly property bool error: root.approvalsError !== "" || root.approvals.state === "unreadable" || root.approvals.state === "failed"
-      visible: message !== "" || root.approvalsError !== ""
-      text: FoamyI18n.t(root.approvalsError || message)
-      textFormat: Text.PlainText
-      wrapMode: Text.WordWrap
-      color: error ? FoamyPalette.onSurface(FoamyPalette.error) : FoamyPalette.mutedText
-      font.family: FoamyStyle.fontFamily
-      font.pixelSize: FoamyStyle.font.bodySmall
-      // Screen readers announce an error when it appears.
-      Accessible.role: error ? Accessible.AlertMessage : Accessible.StaticText
-      Accessible.name: text
-    }
-    // What Foamy Notifications said went wrong with the list, translated.
-    // Not for an unreadable list: the status line above already says it.
-    FoamySettingsError {
-      objectName: "approved-commands-error"
-      width: parent.width
-      text: root.approvals.state !== "unreadable" && root.approvals.error ? FoamyI18n.t(root.approvals.error) : ""
-    }
-
-    Repeater {
-      model: root.approvals.state === "ready" ? root.approvals.commands : []
-      Item {
-        id: approved
-        required property var modelData
-        required property int index
-        width: approvalSection.width
-        implicitHeight: Math.max(command.y + command.implicitHeight, remove.height)
-        // One of Foamy's built-in commands, not one the user approved.
-        Text {
-          id: builtInMark
-          objectName: "approved-command-built-in-" + approved.index
-          visible: approved.modelData.builtIn
-          x: command.x
-          width: command.width
-          height: visible ? implicitHeight : 0
-          text: FoamyI18n.t("Built in")
-          textFormat: Text.PlainText
-          elide: Text.ElideRight
-          color: FoamyPalette.mutedText
-          font.family: FoamyStyle.fontFamily
-          font.pixelSize: FoamyStyle.font.bodySmall
-          font.weight: Font.DemiBold
-        }
-        Text {
-          id: command
-          objectName: "approved-command-" + approved.index
-          // The command reads left to right whatever the language: each line
-          // Foamy sends starts with a left-to-right mark.
-          LayoutMirroring.enabled: false
-          x: FoamyI18n.rightToLeft ? remove.width + FoamyStyle.gapSmall : 0
-          y: builtInMark.height
-          width: parent.width - remove.width - FoamyStyle.gapSmall
-          Accessible.name: (approved.modelData.builtIn ? FoamyI18n.t("Built in") + ": " : "") + approved.modelData.display
-          text: approved.modelData.display
-          textFormat: Text.PlainText
-          wrapMode: Text.WrapAnywhere
-          horizontalAlignment: Text.AlignLeft
-          color: FoamyPalette.secondaryText
-          font.family: FoamyStyle.monoFamily
-          font.pixelSize: FoamyStyle.font.bodySmall
-        }
-        FoamyAction {
-          id: remove
-          objectName: "approved-command-remove-" + approved.index
-          x: FoamyI18n.rightToLeft ? 0 : parent.width - width
-          iconName: "trash"
-          destructive: true
-          focusable: true
-          tooltipText: FoamyI18n.t("Remove this command")
-          onClicked: root.removeApproval(approved.modelData.argv)
         }
       }
     }

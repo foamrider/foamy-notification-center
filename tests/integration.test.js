@@ -391,9 +391,10 @@ test('the source is the Foamy store it reports, an older Foamy, or stock, and a 
    watchProc:{running:true},restartWatch:{interval:30000,restart(){ctx.restarts++}},sourceRetry:{restart(){ctx.retries++}},
    peer:{call(target,method,args,done){ctx.calls.push(method);const [ok,output]=answers[method]||[false,''];done(ok,output)}}})
   ctx.root=ctx
-  // The approval gate and what was read from the peer (live-actions.test.js).
-  // distrustPeer counts a new look at the peer, as Service.qml's does.
+  // What was read from the peer (live-actions.test.js). distrustPeer counts a
+  // new look at the peer, as Service.qml's does.
   ctx.peerGeneration=0;ctx.distrustPeer=()=>{ctx.peerGeneration++}
+  ctx.refreshLiveActions=()=>{}
   for(const name of ['resolveSource','useSource','refreshSettingsPersistence']) vm.runInContext(take(name),ctx)
   return ctx
  }

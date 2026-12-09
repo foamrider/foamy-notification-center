@@ -119,40 +119,20 @@ Item {
     id: peer
   }
   readonly property bool foamySource: sourceKind === "foamy" || sourceKind === "legacy"
-  // Foamy runs a sender's command only after the user approved it in Foamy's
-  // own prompt (`storeInfo.commandApproval`). Only such a Foamy is asked to
-  // run a notification's click or buttons, and only through the names only
-  // it has (invokeDefaultWithApproval, invokeCenterActionWithApproval): an
-  // older Foamy that took this one's place answers them with an error and runs
-  // nothing. With any other source the center uses its fixed image opener or
-  // app focus instead.
-  // Set from each storeInfo answer; cleared while the peer changes, so a
-  // cached answer never outlives the Foamy that gave it.
-  property bool peerApproves: false
-  readonly property bool foamyApproves: sourceKind === "foamy" && peerApproves
   // Counts each new look at the peer (distrustPeer). Every call to Foamy
   // keeps the number it was made under, and a reply made under an older one
   // is dropped: a late reply from the Foamy that was replaced can neither
-  // set the source, the gate, the buttons or the list, nor report an error.
+  // set the source or buttons nor report an error.
   property int peerGeneration: 0
 
-  // Forget what the last Foamy said about its approval gate, and the buttons
-  // and approved commands read from it.
+  // Forget the live actions read from the previous Foamy instance.
   function distrustPeer() {
     peerGeneration++
-    peerApproves = false
     persistenceReading = false
     persistenceAgain = false
     liveActions = ({})
     liveActionsLoading = false
     liveActionsAgain = false
-    approvedCommands = {
-      state: "loading",
-      commands: []
-    }
-    approvalsError = ""
-    approvalsLoading = false
-    approvalsAgain = false
     // A press waiting for the old Foamy's answer: the new one may take a press.
     if (rowAction !== null && rowAction.phase === "pressing")
       rowAction = null
@@ -176,11 +156,7 @@ Item {
           return
         }
         root.useSource("foamy", info)
-        root.peerApproves = info.commandApproval === true
-        if (root.peerApproves) {
-          root.refreshLiveActions()
-          root.refreshApprovedCommands()
-        }
+        root.refreshLiveActions()
         return
       }
       // An older Foamy answers ping but has no storeInfo: its per-file layout.
@@ -242,15 +218,13 @@ Item {
     return env
   }
 
-  // Buttons Foamy Notifications can still press for a notification it received
-  // live in this shell (its memory, at most 24 h): { key: [label, …] }. Only
-  // labels cross; Foamy runs the action, so nothing sender-chosen is stored or
-  // run here. Re-read when the panel opens and when Foamy says they changed.
+  // Live labels and opaque revisions belong to the peer. Only matching
+  // archived rows can offer them while that owner still holds the action.
   property var liveActions: ({})
   property bool liveActionsLoading: false
   property bool liveActionsAgain: false
   function refreshLiveActions() {
-    if (!foamyApproves) {
+    if (sourceKind !== "foamy") {
       liveActions = ({})
       return
     }
@@ -260,88 +234,26 @@ Item {
     }
     liveActionsLoading = true
     var generation = peerGeneration
-    peer.call("foamy.notifications", "centerActions", [], function (ok, output) {
+    peer.call("foamy.notifications", "centerActionsV2", [], function (ok, output) {
       // The peer changed while this was asked: its answer counts for nothing
       // (distrustPeer already let a new question go).
       if (generation !== root.peerGeneration)
         return
       root.liveActionsLoading = false
-      root.liveActions = ok && root.foamyApproves ? Model.parseLiveActions(output) : ({})
+      root.liveActions = ok && root.sourceKind === "foamy" ? Model.parseLiveActions(output) : ({})
       if (root.liveActionsAgain) {
         root.liveActionsAgain = false
         root.refreshLiveActions()
       }
     })
   }
-  // The commands Foamy runs on a click without asking (its "Always allow"
-  // list), for the settings page. Read and removed over IPC; Foamy owns the
-  // list and only its own prompt adds to it. Re-read when the settings open
-  // and when Foamy says the list changed (`peerChanged approvals`).
-  property var approvedCommands: ({
-      state: "loading",
-      commands: []
-    })
-  property string approvalsError: ""
-  property bool approvalsLoading: false
-  property bool approvalsAgain: false
-  function refreshApprovedCommands() {
-    if (!foamyApproves) {
-      approvedCommands = {
-        state: "loading",
-        commands: []
-      }
-      return
-    }
-    if (approvalsLoading) {
-      approvalsAgain = true
-      return
-    }
-    approvalsLoading = true
-    var generation = peerGeneration
-    peer.call("foamy.notifications", "approvedCommands", [], function (ok, output) {
-      if (generation !== root.peerGeneration)
-        return
-      root.approvalsLoading = false
-      // "failed": this center could not read the list; unlike Foamy's own
-      // "unreadable", that says nothing about which commands Foamy allows.
-      root.approvedCommands = !root.foamyApproves ? {
-        state: "loading",
-        commands: []
-      } : ok ? Model.parseApprovedCommands(output) : {
-        state: "failed",
-        commands: []
-      }
-      if (root.approvalsAgain) {
-        root.approvalsAgain = false
-        root.refreshApprovedCommands()
-      }
-    })
-  }
-  function removeApprovedCommand(argv) {
-    if (!foamyApproves || !Array.isArray(argv))
-      return
-    approvalsError = ""
-    var generation = peerGeneration
-    // An object, not a bare array: `qs ipc call` splits an argument written as [a,b].
-    peer.call("foamy.notifications", "removeApprovedCommand", [JSON.stringify({
-        argv: argv
-      })], function (ok, output) {
-      if (generation !== root.peerGeneration)
-        return
-      var result = ok ? String(output || "").trim() : ""
-      // "missing": already gone, which is what the user asked for.
-      if (result !== "ok" && result !== "missing" && result !== "pending")
-        root.approvalsError = "Couldn't remove the command. Try again."
-      root.refreshApprovedCommands()
-    })
-  }
-
   // The one row action in flight, or null. Each click or button press makes
   // a new record, and every answer checks that the record is still the
   // current one, so an answer for an action that ended or was dropped
   // changes nothing:
   //   phase       "pressing": a live button waits for Foamy's answer
-  //               "asking": invokeDefaultWithApproval runs in focusProc
+  //               "asking": the peer is asked to run the captured default
+  //               "probing": the peer only checks archive fallback eligibility
   //               "opening": the fixed image opener runs in focusProc
   //               "focusing": the app focus helper runs in focusProc
   //   visit       the panel visit that started it: only that visit closes
@@ -358,7 +270,6 @@ Item {
   // IPC reports the latest action. Each panel retains the feedback for its own visit.
   property var lastActionFeedback: null
   readonly property string focusError: lastActionFeedback ? lastActionFeedback.message : ""
-  signal actionApprovalPending(var visit)
   // The action that `visit` started succeeded: that visit closes.
   signal focusCompleted(var visit)
 
@@ -389,19 +300,17 @@ Item {
     }
   }
 
-  function pressAction(row, index, visit) {
+  function pressAction(row, index, visit, live) {
     if (row && row.fileAction === "screenshot-buttons") {
       if (index === 0 || index === 1)
         focusNotification(row, true, index === 1 ? "edit-screenshot" : "view-image", visit)
       return
     }
-    // liveActions holds buttons only while foamyApproves: distrustPeer and
-    // refreshLiveActions empty it otherwise, so a listed button is the gate.
-    if (rowAction !== null || !row || !/^[0-9]+-[0-9]+$/.test(String(row.key)) || !(index >= 0 && index < (liveActions[row.key] || []).length))
+    if (rowAction !== null || sourceKind !== "foamy" || !Model.matchingActions(row, live) || !/^[0-9]+-[0-9]+$/.test(String(row.key)) || !Number.isInteger(index) || !live.labels[index])
       return
     startRowAction("pressing", row, visit, "")
     var operation = rowAction
-    peer.call("foamy.notifications", "invokeCenterActionWithApproval", [String(row.key), String(index)], function (ok, output) {
+    peer.call("foamy.notifications", "invokeCenterActionV2", [String(row.key), String(index), live.revision], function (ok, output) {
       // distrustPeer dropped this press: whatever the replaced Foamy did
       // with it says nothing here, and a press made since stays pressing.
       if (root.rowAction !== operation)
@@ -414,17 +323,19 @@ Item {
     })
   }
 
-  // Only an immediate invocation closes the panel. A later handled(keys)
-  // updates history; Foamy sends no result to the center when a user cancels.
+  // A successful invocation closes the panel. A later handled(keys) also
+  // updates history.
   function finishLiveAction(result, operation) {
-    if (result === "invoked")
+    if (result === "stale")
+      root.refreshLiveActions()
+    else if (result === "invoked")
       root.focusCompleted(operation.visit)
-    else if (result === "checking" || result === "approval")
-      root.actionApprovalPending(operation.visit)
     else if (result === "busy")
       actionFailed(operation, "This notification is already being opened. Try again.")
     else if (result === "unavailable")
       actionFailed(operation, "This action is no longer available.")
+    else if (result === "failed")
+      actionFailed(operation, "Could not start this notification action. Try again.")
     else if (result === "invalid")
       actionFailed(operation, "The notification action request was invalid.")
     else
@@ -437,7 +348,7 @@ Item {
     focusProc.running = true
   }
 
-  function focusNotification(row, useDefault, intent, visit) {
+  function focusNotification(row, useDefault, intent, visit, live) {
     if (rowAction !== null || !row || !/^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$/.test(String(row.key)))
       return
     if (useDefault === false) {
@@ -453,14 +364,15 @@ Item {
       return
     }
     // Rows imported from stock have no Foamy action identity.
-    if (!foamyApproves || String(row.key).startsWith("stock-") || row.fileAction === "view-image") {
+    if (String(row.key).startsWith("stock-") || row.fileAction === "view-image" || (sourceKind === "stock" && !live)) {
       startRowAction("opening", row, visit, "")
       focusWithoutAction()
       return
     }
-    startRowAction("asking", row, visit, "")
-    // Probe the running daemon, not an installed plugin that may be disabled.
-    runFocusCommand(["omarchy-shell", "foamy.notifications", "invokeDefaultWithApproval", String(row.key)])
+    // An empty revision only asks whether the archived fallback is safe.
+    var owner = Model.matchingActions(row, live)
+    startRowAction(owner ? "asking" : "probing", row, visit, "")
+    runFocusCommand(["omarchy-shell", "foamy.notifications", "invokeDefaultV2", String(row.key), owner ? owner.revision : ""])
   }
 
   // Without a live action: an accepted archived picture opens with the fixed
@@ -500,7 +412,7 @@ Item {
   function finishFocus(exitCode, exitStatus, output) {
     const operation = rowAction
     const succeeded = exitCode === 0 && exitStatus === 0
-    if (operation.phase === "asking") {
+    if (operation.phase === "asking" || operation.phase === "probing") {
       // Whatever the replaced Foamy did with the click, it says nothing here:
       // no closing, no guidance, no fallback.
       if (operation.generation !== peerGeneration) {
@@ -515,7 +427,7 @@ Item {
         return
       }
       rowAction = null
-      finishLiveAction(result, operation)
+      finishLiveAction(operation.phase === "probing" && result === "invoked" ? "" : result, operation)
       return
     }
     const opening = operation.phase === "opening"
@@ -554,16 +466,9 @@ Item {
         actionFailed(operation, result === "full-size-preview" ? "Could not prepare the full-size screenshot. Showing the saved preview." : "Couldn’t edit the original. Showing the saved preview.")
         return
       }
-      // A row leaves history after the opener only while it is still the
-      // version the opener saw ("original REVISION", or the revision before
-      // the app focus). A row whose copy the viewer is opening ("copy"), or
-      // whose version is unknown, stays: removing it deletes the copy or
-      // could delete a newer notification with the same key.
-      const opened = /^original ([0-9a-f]{64})$/.exec(result)
-      if (opening) {
-        if (opened)
-          removeOpened(operation.entry.key, opened[1])
-      } else if (operation.revision)
+      // A picture launcher can return before the viewer displays the image.
+      // Only a confirmed focus of the sending app dismisses the clicked revision.
+      if (operation.phase === "focusing" && operation.revision)
         removeOpened(operation.entry.key, operation.revision)
       root.focusCompleted(operation.visit)
     } else if (opening || exitCode !== 3 || exitStatus !== 0) {
@@ -1052,7 +957,8 @@ Item {
   property bool doNotDisturb: false
   property bool dndKnown: false
   property string dndError: ""
-  readonly property bool dndBusy: dndProc.running
+  readonly property bool dndBusy: dndProc.launched || dndProc.running
+  property bool dndTogglePending: false
 
   property bool snoozeAvailable: false
   readonly property bool snoozeBusy: snoozeProc.running
@@ -1132,7 +1038,9 @@ Item {
   }
 
   function refreshDnd() {
-    if (dndProc.running) {
+    if (dndTogglePending)
+      return
+    if (dndProc.running || dndProc.launched) {
       dndRefresh.restart()
       return
     }
@@ -1143,8 +1051,14 @@ Item {
   }
 
   function toggleDnd() {
-    if (dndProc.running)
+    if (dndProc.running || dndProc.launched) {
+      // A background status read must yield to a bell click. Repeated presses
+      // while the same toggle is pending share that request.
+      if (dndProc.command[2] === "isDnd")
+        dndTogglePending = true
       return
+    }
+    dndTogglePending = false
     // Toggle in the daemon so a concurrent external change cannot invert stale UI state.
     dndProc.command = ["omarchy-shell", "notifications", "toggleDnd"]
     dndProc.launched = true
@@ -1178,10 +1092,17 @@ Item {
         root.refreshSettingsPersistence()
       root.refreshSnooze()
     }
-    onRunningChanged: if (!running && launched) {
-      launched = false
-      root.applyDndResult(127, 0, "")
-      root.refreshSnooze()
+    onRunningChanged: if (!running) {
+      if (launched) {
+        launched = false
+        root.applyDndResult(127, 0, "")
+        root.refreshSnooze()
+      }
+      if (root.dndTogglePending)
+        Qt.callLater(function () {
+          if (root.dndTogglePending)
+            root.toggleDnd()
+        })
     }
   }
 
@@ -1609,8 +1530,6 @@ Item {
         root.peerPreferencesChanged()
       else if (what === "actions")
         root.refreshLiveActions()
-      else if (what === "approvals")
-        root.refreshApprovedCommands()
       else
         return "error: unknown"
       return "ok"

@@ -146,6 +146,18 @@ impl Store {
         if field(&value, "transient") == Value::Bool(true) {
             return Ok(());
         }
+        let action_revision = match field(&value, "actionRevision") {
+            Value::Str(token)
+                if !key.starts_with("stock-")
+                    && (1..=128).contains(&token.len())
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) =>
+            {
+                Value::Str(token)
+            }
+            _ => Value::Null,
+        };
         let file_stamp = match field(&value, "timestamp").or(Value::int(0)) {
             Value::Num(n) => n.jq(),
             Value::Str(s) => json::tonumber(&s).map_or_else(|_| "0".into(), |n| n.jq()),
@@ -278,6 +290,7 @@ impl Store {
             let [action, _, source, asset, ..] = &ex;
             if *action == file_action
                 && ex_format == "1"
+                && field(&rows[0], "actionRevision") == action_revision
                 && *source == source_hash
                 && *asset == assets_hash
             {
@@ -345,6 +358,9 @@ impl Store {
 
         let mut entry = json::Obj::default();
         entry.insert("key", Value::str(key));
+        if action_revision != Value::Null {
+            entry.insert("actionRevision", action_revision);
+        }
         entry.insert("imageFormat", Value::int(1));
         entry.insert("sourceHash", Value::Str(source_hash));
         let (stock_hash, assets_hash) = if images.sender.incomplete() {

@@ -64,6 +64,7 @@ Ui.Panel {
 
   // ----------------------------------------------------------------- settings
 
+  property var supersededCenterSave: null
   FoamyPrefsQueue {
     id: prefs
     bar: root.bar
@@ -71,10 +72,18 @@ Ui.Panel {
     fields: Preferences.centerFields
     settings: root.settings
     onSaved: {
+      root.supersededCenterSave = null
       root.peerSaveError = ""
       root.peerLastFailed = null
     }
     onFailed: function (key, value) {
+      if (prefs.lastFailed && prefs.lastFailed === root.supersededCenterSave) {
+        root.supersededCenterSave = null
+        prefs.dropPending(key)
+        prefs.lastFailed = null
+        prefs.error = ""
+        return
+      }
       root.preferenceFailed("center", key, value)
     }
   }
@@ -126,7 +135,6 @@ Ui.Panel {
   property int popupGeneration: 0
   property var pendingPopupPreferences: ({})
   property var activePopupSave: null
-  property bool awaitingPeerSave: false
   property string peerSaveError: ""
   property var peerLastFailed: null
   readonly property bool saving: prefs.saving || activePopupSave !== null
@@ -150,17 +158,12 @@ Ui.Panel {
     if (header)
       header.closeMenu()
     endSearch()
-    approvalHint.stop()
     editingSettings = true
     prefs.error = ""
     prefs.lastFailed = null
     peerSaveError = ""
     peerLastFailed = null
     reloadPopupPreferences()
-    if (store) {
-      store.approvalsError = ""
-      store.refreshApprovedCommands()
-    }
     if (settingsPane)
       settingsPane.resetScroll()
     Qt.callLater(function () {
@@ -179,6 +182,8 @@ Ui.Panel {
     var result = JSON.parse(raw)
     if (!result || !result.settings || typeof result.settings !== "object")
       throw Error("Invalid settings response")
+    if (result.saveError !== undefined && (typeof result.saveError !== "string" || result.saveError.length > 256))
+      throw Error("Invalid save error")
     var values = {}
     Preferences.popupFields.forEach(function (field) {
       if (!Preferences.valid("popups", field.key, result.settings[field.key]))
@@ -190,7 +195,9 @@ Ui.Panel {
     return {
       settings: values,
       saving: !!result.saving,
-      saveError: String(result.saveError || "")
+      // A failed reload returns the last valid settings, even if they match the edit.
+      current: result.error === undefined || result.error === "",
+      saveError: result.saveError || ""
     }
   }
   function applyPopupPreferences(raw) {
@@ -225,6 +232,8 @@ Ui.Panel {
     if (scope === "center") {
       peerSaveError = ""
       peerLastFailed = null
+      if (Preferences.valid("center", key, value))
+        Plugin.ServiceRegistry.centerPreferenceEdited(moduleName, key)
       prefs.save(key, value)
       return
     }
@@ -237,6 +246,7 @@ Ui.Panel {
     prefs.lastFailed = null
     peerSaveError = ""
     peerLastFailed = null
+    Plugin.ServiceRegistry.popupPreferenceEdited(root, key)
     popupGeneration++
     var overlay = Object.assign({}, popupPending)
     overlay[key] = value
@@ -249,6 +259,42 @@ Ui.Panel {
     }
     pendingPopupPreferences = queued
     flushPopupPreferences()
+  }
+  Connections {
+    target: Plugin.ServiceRegistry
+    function onCenterPreferenceEdited(moduleName, key) {
+      if (moduleName !== root.moduleName)
+        return
+      if (prefs.lastFailed && prefs.lastFailed.key === key) {
+        prefs.lastFailed = null
+        prefs.error = ""
+      }
+      // finish() publishes the current attempt as lastFailed if the host rejects it.
+      if (prefs.current && prefs.current.key === key)
+        root.supersededCenterSave = prefs.current
+      if (prefs.waiting.length)
+        prefs.waiting = prefs.waiting.filter(item => item.key !== key)
+    }
+    function onPopupPreferenceEdited(panel, key) {
+      if (panel === root)
+        return
+      if (root.peerLastFailed && root.peerLastFailed.key === key) {
+        root.peerLastFailed = null
+        root.peerSaveError = ""
+      }
+      if (root.activePopupSave && root.activePopupSave.key === key)
+        root.activePopupSave.superseded = true
+      if (Object.prototype.hasOwnProperty.call(root.pendingPopupPreferences, key)) {
+        const pending = Object.assign({}, root.pendingPopupPreferences)
+        delete pending[key]
+        root.pendingPopupPreferences = pending
+      }
+      if (Object.prototype.hasOwnProperty.call(root.popupPending, key)) {
+        const overlay = Object.assign({}, root.popupPending)
+        delete overlay[key]
+        root.popupPending = overlay
+      }
+    }
   }
   function flushPopupPreferences() {
     if (activePopupSave !== null || popupSettingsLoading)
@@ -265,73 +311,107 @@ Ui.Panel {
       scope: "popups",
       key: next.key,
       value: next.value,
-      gen: gen
+      gen: gen,
+      phase: "sending"
     }
     // Leading space: on FoamyPeerIpc's CLI path `qs ipc` would split a JSON
     // array argument into a list (or read a negative number as an option).
     peer.call("foamy.notifications", "setPreference", [next.key, " " + JSON.stringify(next.value)], function (ok, output) {
       if (!root.activePopupSave || root.activePopupSave.gen !== gen)
         return
-      if (ok && String(output).trim() === "saving")
-        root.awaitingPeerSave = true
-      else
+      const phase = root.activePopupSave.phase
+      if (phase !== "sending" && phase !== "changed")
+        throw new Error("Popup save acknowledgment while " + phase)
+      if (!ok || String(output).trim() !== "saving") {
         root.finishPopupPreference(gen, false, null)
+        return
+      }
+      // A change can arrive while the CLI acknowledgment is still in flight.
+      root.activePopupSave.phase = "waiting"
+      if (phase === "changed")
+        root.checkPopupSave(gen)
     })
   }
   // A failed save: the field shows the stored value again and accepts the same
   // number as a fresh attempt ("Try again" must be able to retry it).
   signal preferenceFailed(string scope, string key, var value)
-  function finishPopupPreference(gen, ok, nextSettings) {
+  function finishPopupPreference(gen, ok, nextSettings, error) {
     if (!activePopupSave || activePopupSave.gen !== gen)
       return
     var done = activePopupSave
     popupGeneration++
     activePopupSave = null
-    awaitingPeerSave = false
-    if (nextSettings) {
+    if (nextSettings && !done.superseded) {
       popupSettingsAvailable = true
       popupSettings = nextSettings
     }
+    // A newer edit owns this field and its Retry action, even if the first write failed.
     if (!Object.prototype.hasOwnProperty.call(pendingPopupPreferences, done.key)) {
       let overlay = Object.assign({}, popupPending)
       delete overlay[done.key]
       popupPending = overlay
-    }
-    if (!ok) {
-      peerSaveError = "Could not save settings. Try again."
-      peerLastFailed = {
-        key: done.key,
-        value: done.value
+      if (!ok && !done.superseded) {
+        peerSaveError = error || "Could not save settings. Try again."
+        peerLastFailed = {
+          key: done.key,
+          value: done.value
+        }
+        console.warn("Foamy Notification Center: settings save failed for popups", done.key)
+        preferenceFailed("popups", done.key, done.value)
       }
-      console.warn("Foamy Notification Center: settings save failed for popups", done.key)
-      preferenceFailed("popups", done.key, done.value)
     }
     Qt.callLater(function () {
       root.flushPopupPreferences()
       root.reloadPopupPreferences()
     })
   }
+  function checkPopupSave(gen) {
+    activePopupSave.phase = "checking"
+    peer.call("foamy.notifications", "preferences", [], function (ok, output) {
+      const save = root.activePopupSave
+      if (!save || save.gen !== gen)
+        return
+      // Changes during this read supersede its snapshot. One fresh read
+      // covers them all, even if the old reply matches or reports an error.
+      if (save.phase === "recheck") {
+        root.checkPopupSave(gen)
+        return
+      }
+      save.phase = "waiting"
+      var parsed = null
+      try {
+        parsed = ok ? root.parsePopupPreferences(output) : null
+      } catch (e) {
+        parsed = null
+      }
+      // The peer may signal idle before its configuration reload. Wait for
+      // the matching value on a later change, up to the existing deadline.
+      if (parsed && parsed.saving)
+        return
+      if (!parsed)
+        root.finishPopupPreference(gen, false, null)
+      else if (parsed.saveError)
+        root.finishPopupPreference(gen, false, parsed.settings, parsed.saveError)
+      else if (!parsed.current)
+        root.finishPopupPreference(gen, false, null)
+      else if (parsed.settings[save.key] === save.value)
+        root.finishPopupPreference(gen, true, parsed.settings)
+    })
+  }
   Connections {
     target: root.store
     function onPeerPreferencesChanged() {
-      if (!root.awaitingPeerSave || !root.activePopupSave) {
+      var save = root.activePopupSave
+      if (!save)
         root.reloadPopupPreferences()
-        return
-      }
-      var gen = root.activePopupSave.gen
-      peer.call("foamy.notifications", "preferences", [], function (ok, output) {
-        if (!root.activePopupSave || root.activePopupSave.gen !== gen)
-          return
-        var parsed = null
-        try {
-          parsed = ok ? root.parsePopupPreferences(output) : null
-        } catch (e) {
-          parsed = null
-        }
-        if (parsed && parsed.saving)
-          return
-        root.finishPopupPreference(gen, !!parsed && !parsed.saveError, parsed ? parsed.settings : null)
-      })
+      else if (save.phase === "waiting")
+        root.checkPopupSave(save.gen)
+      else if (save.phase === "sending")
+        save.phase = "changed"
+      else if (save.phase === "checking")
+        save.phase = "recheck"
+      else if (save.phase !== "changed" && save.phase !== "recheck")
+        throw new Error("Popup preference change while " + save.phase)
     }
   }
   FoamyPeerIpc {
@@ -476,22 +556,12 @@ Ui.Panel {
     })
   }
 
-  // The peer cannot report a cancellation. Give a short hint only to the
-  // panel visit that asked, without leaving an approval state behind.
-  Timer {
-    id: approvalHint
-    interval: 6000
-  }
   Connections {
     target: root.store
     function onLastActionFeedbackChanged() {
       const feedback = root.store.lastActionFeedback
       if (feedback && feedback.visit === root.actionVisit)
         root.actionFeedback = feedback.message ? feedback : null
-    }
-    function onActionApprovalPending(visit) {
-      if (root.opened && !root.editingSettings && root.actionVisit === visit)
-        approvalHint.restart()
     }
     // One Service serves every monitor's panel: only the visit that started
     // the action closes, not another monitor's panel or a later visit.
@@ -656,30 +726,37 @@ Ui.Panel {
     } else if (row.kind === "header") {
       if (row.group.entries.length > 1)
         toggleGroup(row.group.key)
-    } else
-      activate(row.entry)
+    } else {
+      const card = cursorCard()
+      if (card)
+        activate(card.entry, card.live)
+    }
   }
 
   // --------------------------------------------------------------- activating
 
-  function activate(row) {
+  function activate(row, live) {
     if (!row || clickAction === "Nothing")
       return
-    approvalHint.stop()
     if (store)
-      store.focusNotification(row, clickAction === "Auto", "", root.actionVisit)
+      store.focusNotification(row, clickAction === "Auto", "", root.actionVisit, live)
   }
 
   // A button Foamy Notifications can still press (number keys on the cursor's row).
-  function pressAction(row, index) {
-    approvalHint.stop()
+  function pressAction(row, index, live) {
     if (store)
-      store.pressAction(row, index, root.actionVisit)
+      store.pressAction(row, index, root.actionVisit, live)
+  }
+  function cursorCard() {
+    if (!rowsCurrent || cursorOnSettings || cursorIndex < 0 || cursorIndex >= rows.length || rows[cursorIndex].kind !== "message")
+      return null
+    var item = list ? list.itemAtIndex(cursorIndex) : null
+    return item && !item.retired && item.rowId === rows[cursorIndex].id ? item.card : null
   }
   function pressCursorAction(index) {
-    if (!rowsCurrent || cursorOnSettings || cursorIndex < 0 || cursorIndex >= rows.length || rows[cursorIndex].kind !== "message")
-      return
-    pressAction(rows[cursorIndex].entry, index)
+    var card = cursorCard()
+    if (card && card.actions[index])
+      pressAction(card.entry, index, card.live)
   }
 
   // ---------------------------------------------------------------- lifecycle
@@ -688,7 +765,6 @@ Ui.Panel {
 
   onOpenedChanged: {
     // Action feedback belongs to this panel visit, not the persistent archive.
-    approvalHint.stop()
     if (actionFeedback && !actionFeedback.key && store && store.lastActionFeedback === actionFeedback)
       store.lastActionFeedback = null
     actionFeedback = null
@@ -1075,13 +1151,13 @@ Ui.Panel {
             width: parent.width - FoamyStyle.padding * 2
             textFormat: Text.PlainText
             readonly property string errorText: keyCatcher.search.pasteError ? root.tr(keyCatcher.search.pasteError) : (root.store ? root.tr(root.store.snoozeError || root.store.dndError || (root.actionFeedback && !root.actionFeedback.key && root.actionFeedback.message) || root.store.loadError || root.store.removalError || root.store.seenError) : "") || root.persistenceWarning
-            text: errorText || (approvalHint.running ? root.tr("Check Notifications for an approval prompt. It may be on another monitor.") : "")
+            text: errorText
             visible: text !== ""
-            color: errorText ? FoamyPalette.onSurface(FoamyPalette.error) : FoamyPalette.mutedText
+            color: FoamyPalette.onSurface(FoamyPalette.error)
             font.family: root.fontFamily
             font.pixelSize: FoamyStyle.font.bodySmall
             wrapMode: Text.WordWrap
-            Accessible.role: errorText ? Accessible.AlertMessage : Accessible.StaticText
+            Accessible.role: Accessible.AlertMessage
           }
 
           // ------------------------------------------------------ list
@@ -1116,6 +1192,7 @@ Ui.Panel {
 
                 delegate: Item {
                   id: delegateRoot
+                  readonly property alias card: rowLoader.item
                   required property string rowId
                   // Qt can deliver removal after the source map has already advanced.
                   property var retainedData: null
@@ -1235,12 +1312,15 @@ Ui.Panel {
                       onPointerHovered: function (scenePosition) {
                         root.pointerHovered(scenePosition)
                       }
-                      actions: entry.fileAction === "screenshot-buttons" ? [root.tr("Open"), root.tr("Edit")] : root.store && root.store.liveActions[entry.key] ? root.store.liveActions[entry.key] : []
+                      live: Model.matchingActions(entry, root.store ? root.store.liveActions[entry.key] : null)
+                      actions: entry.fileAction === "screenshot-buttons" ? [root.tr("Open"), root.tr("Edit")] : live ? live.labels : []
                       actionError: root.actionFeedback && root.actionFeedback.key === entry.key && root.actionFeedback.revision === (entry.revision || "") ? root.tr(root.actionFeedback.message) : ""
                       actionsEnabled: !!root.store && !root.store.pressingAction
-                      onClicked: root.activate(entry)
-                      onActionRequested: function (index) {
-                        root.pressAction(entry, index)
+                      onClicked: function (row, owner) {
+                        root.activate(row, owner)
+                      }
+                      onActionRequested: function (row, index, owner) {
+                        root.pressAction(row, index, owner)
                       }
                       onRemoveRequested: root.remove(entry.key)
                     }
@@ -1291,15 +1371,6 @@ Ui.Panel {
             popupInstalled: root.popupPluginInstalled
             popupAvailable: root.popupPluginInstalled && root.popupSettingsAvailable
             loading: root.popupSettingsLoading
-            approvalsAvailable: !!root.store && root.store.foamyApproves
-            approvals: root.store ? root.store.approvedCommands : ({
-                state: "loading",
-                commands: []
-              })
-            approvalsError: root.store ? root.store.approvalsError : ""
-            onRemoveApproval: function (argv) {
-              root.store.removeApprovedCommand(argv)
-            }
             page: settingsPane
             onSave: function (scope, key, value) {
               root.savePreference(scope, key, value)

@@ -4,9 +4,15 @@
 
 var CRITICAL_URGENCY = 2
 
-// Foamy Notifications' `centerActions` reply: { key: [label, …] } for the
-// notifications whose buttons it can still press (in its memory, at most 24 h;
-// nothing about them is stored here). Anything malformed is dropped.
+function validActionRevision(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 && !/[^A-Za-z0-9._-]/.test(value)
+}
+
+// The archive and the live peer can deliver replacements in either order.
+function matchingActions(row, live) {
+  return row && live && validActionRevision(live.revision) && row.actionRevision === live.revision ? live : null
+}
+
 function parseLiveActions(text) {
   var out = {}
   var value = null
@@ -14,73 +20,17 @@ function parseLiveActions(text) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return out
   var keys = Object.keys(value).slice(0, 400)
   for (var i = 0; i < keys.length; i++) {
-    var labels = value[keys[i]]
-    if (!/^[0-9]+-[0-9]+$/.test(keys[i]) || !Array.isArray(labels) || labels.length === 0 || labels.length > 12) continue
-    if (!labels.every(function(label) { return typeof label === "string" && label.trim() !== "" })) continue
-    out[keys[i]] = labels.map(function(label) { return label.slice(0, 80) })
+    var live = value[keys[i]]
+    if (!/^[0-9]+-[0-9]+$/.test(keys[i]) || !live || !validActionRevision(live.revision)) continue
+    var labels = live.labels
+    if (!Array.isArray(labels) || labels.length > 12 || !labels.every(function(label) { return typeof label === "string" })) continue
+    // Keep each wire index even when its bounded label cannot be displayed.
+    out[keys[i]] = { revision: live.revision, labels: labels.map(function(label) {
+      var text = label.slice(0, 80)
+      return text.trim() ? text : ""
+    }) }
   }
   return out
-}
-
-// Foamy's always-allowed commands (its `approvedCommands` IPC reply), for
-// the settings page: { state: "ready" | "loading" | "unreadable" | "failed",
-// error, commands: [{ argv, display }] }. "unreadable" is Foamy saying its
-// file was rejected, so no command is allowed; "failed" is this center not
-// able to read Foamy's reply, which says nothing about what Foamy allows.
-// `error` is Foamy's own message (at most 300 characters, "" for none). No
-// entry is left out without a word: a reply that is not this shape, holds more
-// than 100 of the user's commands or more than APPROVED_BUILT_IN_LIMIT
-// built-in ones (`builtIn`, a boolean on every entry), or an entry that is not
-// a valid argv (Foamy's helper's rules: 1 to 32 strings of at most 4,096
-// characters, no NUL, a program that is not empty and does not start with
-// "-") with its display reads as
-// "failed" (nothing is listed, so nothing is shown as removable that is not),
-// and a display longer than 4,096 characters is shortened with "…" (its argv,
-// which removes it, stays whole).
-// `display` is the escaped text Foamy's prompt shows; it is drawn as plain text.
-var APPROVED_DISPLAY_LIMIT = 4096
-// Foamy has three built-in commands; this bound leaves room for a later list
-// and still keeps a reply bounded. The center never adds to it.
-var APPROVED_BUILT_IN_LIMIT = 16
-// The messages Foamy Notifications reports about its list (the reply's
-// `error`; its Service.qml, reportApprovals). The settings page shows them
-// through the catalog, so each has an entry there; any other text shows as
-// Foamy wrote it.
-var FOAMY_APPROVALS_ERRORS = [
-  "Cannot read the always-allowed commands; none are allowed",
-  "The always-allowed commands are full",
-  "Could not save the approved command",
-  "Could not save the change to the always-allowed commands"
-]
-function parseApprovedCommands(text) {
-  var value = null
-  try { value = JSON.parse(String(text || "")) } catch (e) { value = null }
-  if (!value || typeof value !== "object" || Array.isArray(value) || !Array.isArray(value.commands) ||
-      ["ready", "loading", "unreadable"].indexOf(value.state) < 0)
-    return { state: "failed", error: "", commands: [] }
-  var error = typeof value.error === "string" ? value.error.slice(0, 300) : ""
-  var builtIn = value.commands.filter(function(entry) { return !!entry && entry.builtIn === true }).length
-  var valid = builtIn <= APPROVED_BUILT_IN_LIMIT && value.commands.length - builtIn <= 100 && value.commands.every(function(entry) {
-    return !!entry && typeof entry === "object" && typeof entry.builtIn === "boolean" &&
-      Array.isArray(entry.argv) && entry.argv.length > 0 && entry.argv.length <= 32 &&
-      entry.argv.every(function(arg) { return typeof arg === "string" && arg.length <= 4096 && arg.indexOf("\u0000") < 0 }) &&
-      entry.argv[0] !== "" && entry.argv[0].charAt(0) !== "-" &&
-      typeof entry.display === "string" && entry.display.length > 0
-  })
-  if (!valid)
-    return { state: "failed", error: error, commands: [] }
-  var commands = value.commands.map(function(entry) {
-    var display = entry.display
-    if (display.length > APPROVED_DISPLAY_LIMIT) {
-      // Never cut a surrogate pair in two.
-      var end = APPROVED_DISPLAY_LIMIT
-      var code = display.charCodeAt(end - 1)
-      if (code >= 0xd800 && code <= 0xdbff) end--
-      display = display.slice(0, end) + "\u2026"
-    }
-    return { argv: entry.argv.slice(), display: display, builtIn: entry.builtIn }
-  })
-  return { state: value.state, error: error, commands: commands }
 }
 
 // Whether a click offers a picture: only for a row whose preview the helper
@@ -156,6 +106,19 @@ function cleanGlyph(raw) {
   return s.slice(0, end)
 }
 
+function addGroupEntry(group, entry, host) {
+  // A browser-wide stack with several websites has no single website favicon.
+  if (group.hostname !== host) { group.hostname = ""; group.iconEntry = null }
+  // Archived image fields can be avatars; only appIcon identifies the app.
+  if (!group.appIcon && entry.appIcon) group.appIcon = String(entry.appIcon)
+  if (!group.glyph && entry.glyph) {
+    var glyph = cleanGlyph(entry.glyph)
+    if (glyph) group.glyph = glyph
+  }
+  group.critical = group.critical || Number(entry.urgency) === CRITICAL_URGENCY
+  group.entries.push(entry)
+}
+
 function groupsFor(entries, browserGrouping, identity) {
   identity = identity || DefaultIdentity
   browserGrouping = ["browser", "hostname", "none"].indexOf(browserGrouping) >= 0 ? browserGrouping : "browser"
@@ -184,16 +147,7 @@ function groupsFor(entries, browserGrouping, identity) {
       byApp[key] = group
       groups.push(group)
     }
-    // A browser-wide stack with several websites has no single website favicon.
-    if (group.hostname !== host) { group.hostname = ""; group.iconEntry = null }
-    // Archived image fields can be avatars; only appIcon identifies the app.
-    if (!group.appIcon && entry.appIcon) group.appIcon = String(entry.appIcon)
-    if (!group.glyph && entry.glyph) {
-      var glyph = cleanGlyph(entry.glyph)
-      if (glyph) group.glyph = glyph
-    }
-    group.critical = group.critical || Number(entry.urgency) === CRITICAL_URGENCY
-    group.entries.push(entry)
+    addGroupEntry(group, entry, host)
   }
   return groups
 }
@@ -222,9 +176,8 @@ function stackRows(entries, expanded, filter, browserGrouping, identity) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    matchingActions: matchingActions,
     parseLiveActions: parseLiveActions,
-    parseApprovedCommands: parseApprovedCommands,
-    FOAMY_APPROVALS_ERRORS: FOAMY_APPROVALS_ERRORS,
     fileCommand: fileCommand,
     CRITICAL_URGENCY: CRITICAL_URGENCY,
     unreadState: unreadState,

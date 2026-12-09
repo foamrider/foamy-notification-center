@@ -9,6 +9,7 @@ const Model = require("./qml-process.cjs").loadJs("Model.js")
 const helper = require("./helper.cjs")
 // The revision of a row as the panel shows it (`list` and `watch` give one).
 const SHOWN = "0123456789abcdef".repeat(4)
+const LIVE = {revision: "sender-1", labels: []}
 
 const panel = fs.readFileSync(path.join(__dirname, "../Panel.qml"), "utf8")
 const start = panel.indexOf("  function activate(")
@@ -16,7 +17,7 @@ const activate = panel.slice(start, panel.indexOf("\n  }", start) + 4)
 
 function view(mode = "Auto") {
   const state = vm.createContext({
-    clickAction: mode, approvalHint: {stop() {}}, Model, store: { focusNotification(row, useDefault) { state.delegated.push([row, useDefault]) } }, omarchyPath: "/omarchy",
+    clickAction: mode, Model, store: { focusNotification(row, useDefault) { state.delegated.push([row, useDefault]) } }, omarchyPath: "/omarchy",
     actions: [], images: [], delegated: [], removed: [], closed: 0,
     Util: { execArgv(argv) { state.actions.push(argv) } },
     Quickshell: { execDetached(argv) { state.images.push(argv) } },
@@ -158,7 +159,7 @@ test("a confirmed unavailable default focuses the app, and an invoked default co
   const row = { key: "100-1", app: "Vivaldi", revision: SHOWN }
   const state = focusService()
   state.focusNotification(row)
-  assert.deepEqual(Array.from(state.focusProc.command), ["timeout", "--kill-after=1s", "5s", "omarchy-shell", "foamy.notifications", "invokeDefaultWithApproval", row.key])
+  assert.deepEqual(Array.from(state.focusProc.command), ["timeout", "--kill-after=1s", "5s", "omarchy-shell", "foamy.notifications", "invokeDefaultV2", row.key, ""])
   state.focusProc.running = false
   state.finishFocus(0, 0, "unavailable")
   assert.deepEqual(Array.from(state.focusProc.command), ["timeout", "--kill-after=1s", "5s", "bash", "/plugin/bin/focus-notification-app", "/omarchy", row.app])
@@ -166,7 +167,7 @@ test("a confirmed unavailable default focuses the app, and an invoked default co
   state.finishFocus(0, 0, "")
   assert.equal(state.completed, 1)
   const live = focusService()
-  live.focusNotification(row)
+  live.focusNotification({...row, actionRevision: LIVE.revision}, true, "", null, LIVE)
   live.focusProc.running = false
   live.finishFocus(0, 0, "invoked")
   assert.equal(live.completed, 1)
@@ -176,7 +177,7 @@ test("a confirmed unavailable default focuses the app, and an invoked default co
 test("an inconclusive default never starts the picture or app fallback", () => {
   for (const preview of ["", "file:///s/images/100-1-preview.png"]) {
     for (const [code, status, reply] of [[124, 0, ""], [1, 0, "unavailable"], [0, 1, "invoked"], [0, 0, ""],
-        [0, 0, "Target not found."], [0, 0, "Function not found."], [0, 0, "unexpected"]]) {
+        [0, 0, "invoked"], [0, 0, "Target not found."], [0, 0, "Function not found."], [0, 0, "unexpected"]]) {
       const state = focusService()
       state.focusNotification({ key: "100-1", app: "Vivaldi", preview, revision: SHOWN })
       state.focusProc.running = false
@@ -188,14 +189,12 @@ test("an inconclusive default never starts the picture or app fallback", () => {
     }
   }
 })
-// Foamy runs a sender's command only after its own approval prompt
-// (storeInfo.commandApproval); only such a Foamy is asked to run a click.
-test("without Foamy's approval gate a click never asks Foamy to run a command",()=>{
- const state=focusService();state.foamyApproves=false
+test("without a live Foamy source a click focuses the app, while a fixed picture action stays fixed",()=>{
+ const state=focusService();state.sourceKind="stock"
  state.focusNotification({key:"100-1",app:"Vivaldi"})
  assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","bash","/plugin/bin/focus-notification-app","/omarchy","Vivaldi"])
  assert.equal(state.rowAction.phase,"focusing")
- const picture=focusService();picture.foamyApproves=false
+ const picture=focusService();picture.sourceKind="stock"
  picture.focusNotification({key:"100-1",app:"omarchy-action",file:"/tmp/a.png",preview:"file:///s/images/100-1-preview.png",fileAction:"edit-screenshot",execArgv:'["unsafe"]',revision:SHOWN})
  assert.deepEqual(Array.from(picture.focusProc.command),["timeout","--kill-after=1s","20s","bash","/plugin/bin/open-notification-image","edit-screenshot","100-1",SHOWN])
 })
@@ -204,19 +203,10 @@ test("a stock archive row still focuses its app after switching to Foamy", () =>
   state.focusNotification({ key: "stock-abc", app: "Vivaldi", revision: SHOWN })
   assert.deepEqual(Array.from(state.focusProc.command).slice(3), ["bash", "/plugin/bin/focus-notification-app", "/omarchy", "Vivaldi"])
 })
-test("a click Foamy is checking keeps the panel open and opens nothing else",()=>{
- const visit = {}
- const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"},true,"",visit)
- const asked=Array.from(state.focusProc.command)
- state.focusProc.running=false;state.finishFocus(0,0,"checking")
- assert.deepEqual(Array.from(state.focusProc.command),asked,"no fallback ran")
- assert.equal(state.completed,0);assert.equal(state.focusError,"");assert.equal(state.removed.length,0)
- assert.equal(state.hintVisit,visit,"approval guidance belongs to the invoking panel visit")
-})
 // A reply from a Foamy that was replaced while the click ran (distrustPeer
 // counted a new peerGeneration) closes nothing, says nothing, falls back to nothing.
 test("a click's reply from a replaced Foamy counts for nothing",()=>{
- for(const output of ["invoked","checking","approval","busy","unavailable",""]) {
+ for(const output of ["invoked","busy","unavailable",""]) {
   const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"})
   const asked=Array.from(state.focusProc.command)
   state.peerGeneration++
@@ -225,20 +215,10 @@ test("a click's reply from a replaced Foamy counts for nothing",()=>{
   assert.equal(state.focusProc.running,false,output)
   assert.equal(state.completed,0,output);assert.equal(state.focusError,"",output);assert.equal(state.rowAction,null,output)
   // The next click asks under the new generation and counts again.
-  state.focusNotification({key:"100-1",app:"Vivaldi"})
+  state.focusNotification({key:"100-1",app:"Vivaldi",actionRevision:LIVE.revision},true,"",null,LIVE)
   state.focusProc.running=false;state.finishFocus(0,0,"invoked")
   assert.equal(state.completed,1,output)
  }
-})
-test("a click Foamy holds for approval shows why, keeps the entry and opens nothing else",()=>{
- const visit = {}
- const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi",preview:"file:///s/images/100-1-preview.png"},true,"",visit)
- const asked=Array.from(state.focusProc.command)
- state.focusProc.running=false;state.finishFocus(0,0,"approval")
- assert.equal(state.focusError,"")
- assert.deepEqual(Array.from(state.focusProc.command),asked,"no fallback ran")
- assert.equal(state.rowAction,null);assert.equal(state.removed.length,0);assert.equal(state.completed,0)
- assert.equal(state.hintVisit,visit,"approval guidance belongs to the invoking panel visit")
 })
 test("focus failure and busy action retain history; focus-only skips the callback",()=>{
  const state=focusService();state.focusNotification({key:"100-1",app:"Vivaldi"},false)
@@ -261,7 +241,7 @@ test("a failed launch retains the row and a subsequent focus can run",()=>{
  const state=focusService()
  state.focusProc=processFixture(serviceSource,"focusProc",state,{focusOutput:{text:""}})
  state.focusNotification({key:"100-1",app:"Vivaldi"})
- assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefaultWithApproval","100-1"])
+ assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefaultV2","100-1",""])
  // With no exited() the failed launch still settles and never starts a fallback.
  state.focusProc.failStart()
  assert.equal(state.focusProc.launched,false)
@@ -323,34 +303,17 @@ test("live sender actions win for other pictures and their expired rows use the 
  const copy="/state with spaces/images/100-1-preview.png"
  for (const [fileAction, intent] of [["", "view-image"], ["arbitrary command", "view-image"]]) {
   const row = {key:"100-1",app:"omarchy-action",file:"/tmp/image with spaces.png",preview:"file://"+copy,fileAction,execArgv:'["unsafe"]',revision:SHOWN}
-  const live = focusService(); live.focusNotification(row)
+  const live = focusService(); live.focusNotification({...row, actionRevision: LIVE.revision}, true, "", null, LIVE)
   live.focusProc.running=false; live.finishFocus(0,0,"invoked")
   assert.equal(live.completed,1); assert.equal(live.removed.length,0)
   const expired = focusService(); expired.focusNotification(row)
   expired.focusProc.running=false; expired.finishFocus(0,0,"unavailable")
   assert.deepEqual(Array.from(expired.focusProc.command),["timeout","--kill-after=1s","20s","bash","/plugin/bin/open-notification-image",intent,"100-1",SHOWN])
   assert.equal(expired.removed.length,0)
-  // The opener names the row version it opened; the removal goes through
-  // `opened`, which removes only that version. Other output removes nothing.
-  const revision="0123456789abcdef".repeat(4)
-  expired.focusProc.running=false; expired.finishFocus(0,0,`original ${revision}\n`)
-  assert.equal(expired.removed.length,0); assert.equal(expired.completed,1)
-  assert.deepEqual(Array.from(expired.openedProc.command),["helper","opened","100-1",revision])
-  expired.openedProc.running=false; expired.finishOpened(0,0,'{"ok":true,"removed":true}\n')
-  assert.deepEqual(Array.from(expired.removed),[row.key])
-  for(const output of ["",'{"ok":true,"removed":false}','{"ok":false,"error":"x"}']) {
-   const changed=focusService(); changed.focusNotification(row)
-   changed.focusProc.running=false; changed.finishFocus(0,0,"unavailable")
-   changed.focusProc.running=false; changed.finishFocus(0,0,`original ${revision}`)
-   changed.openedProc.running=false; changed.finishOpened(output?0:1,0,output)
-   assert.equal(changed.removed.length,0,output); assert.equal(changed.completed,1)
-  }
-  for(const output of ["","original","original "+revision.toUpperCase(),"copy","original "+revision+"0"]) {
-   const other=focusService(); other.focusNotification(row)
-   other.focusProc.running=false; other.finishFocus(0,0,"unavailable")
-   other.focusProc.running=false; other.finishFocus(0,0,output)
-   assert.equal(other.removed.length,0,output); assert.equal(other.openedProc.running,false,output); assert.equal(other.completed,1)
-  }
+  // The opener identifies the image it handed off. The viewer may still fail.
+  expired.focusProc.running=false; expired.finishFocus(0,0,`original ${SHOWN}\n`)
+  assert.equal(expired.completed,1)
+  assert.equal(expired.openedProc.running,false,"a picture launch must not dismiss the row")
  }
 })
 test("screenshot cards and both buttons open the clicked revision without a peer command", () => {
@@ -712,6 +675,43 @@ function pictureStore(temp,store=path.join(temp,"a store"),named=path.join(store
   } }
 }
 
+async function checkEditorLifetime(temp, bin, helper, store, rev) {
+ // A long-lived editor must not hold the center's process or output pipes
+ // open: spawnSync returns only after the launcher exited and its stdout and
+ // stderr closed, so a launcher that waits for the editor hits the timeout.
+ const pidFile=path.join(temp,"editor.pid")
+ // The stub renames a finished file into place, so the test never reads a
+ // half-written pid. An empty pid would read as 0, and kill(0) signals the
+ // test's own process group.
+ fs.writeFileSync(path.join(bin,"omasnap"),'#!/bin/bash\nprintf "%s" "$$" > "$PIDFILE.tmp" && /usr/bin/mv "$PIDFILE.tmp" "$PIDFILE"\nexec sleep 30\n',{mode:0o755})
+ const deadline=Date.now()+2000
+ const editorPid=()=>{
+  const pid=Number(fs.readFileSync(pidFile,"utf8"))
+  assert.ok(Number.isInteger(pid)&&pid>1,`the editor wrote an invalid pid ${pid}`)
+  return pid
+ }
+ try {
+  const result=spawnSync("/usr/bin/bash",[helper,"edit-screenshot","100-1",rev],{env:{...process.env,HOME:temp,PATH:bin,PIDFILE:pidFile,NC_STORE:store},encoding:"utf8",timeout:5000,detached:true})
+  assert.equal(result.error,undefined);assert.equal(result.signal,null);assert.equal(result.status,0,result.stderr)
+  // The editor still runs in its own session: killing the timed launcher's
+  // process group (`timeout --kill-after=1s 5s`) must not kill the opened viewer.
+  while(!fs.existsSync(pidFile)&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20))
+  assert.ok(fs.existsSync(pidFile),"the editor never started")
+  try { process.kill(-result.pid,"SIGKILL") } catch(error) { if(error.code!=="ESRCH") throw error }
+  await new Promise(resolve=>setTimeout(resolve,30))
+  process.kill(editorPid(),0)
+ } finally {
+  // Stop the stub editor before the temporary directory goes, also when an
+  // assertion failed.
+  while(!fs.existsSync(pidFile)&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20))
+  // Never kill(0) here: a pid that is not valid already failed the test
+  // above. An editor that already ended is fine; any other error is logged,
+  // since a throw here would hide the assertion that failed.
+  const pid=fs.existsSync(pidFile)?Number(fs.readFileSync(pidFile,"utf8")):0
+  if(Number.isInteger(pid)&&pid>1) try { process.kill(pid,"SIGKILL") } catch(error) { if(error.code!=="ESRCH") console.error("could not stop the stub editor:",error) }
+ }
+}
+
 test("the opener gives programs private snapshots, selects a cached preview for changed originals, and takes no path", async t => {
  // Canonical, as the helper names an original.
  const temp=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"notification-image-open-")))
@@ -872,40 +872,7 @@ test("the opener gives programs private snapshots, selects a cached preview for 
  const unavailable=path.join(temp,"unavailable");fs.mkdirSync(unavailable)
  fs.symlinkSync("/usr/bin/jq",path.join(unavailable,"jq"))
  assert.equal(click("edit-screenshot","100-1",{PATH:unavailable}).status,127)
- // A long-lived editor must not hold the center's process or output pipes
- // open: spawnSync returns only after the launcher exited and its stdout and
- // stderr closed, so a launcher that waits for the editor hits the timeout.
- const pidFile=path.join(temp,"editor.pid")
- // The stub renames a finished file into place, so the test never reads a
- // half-written pid. An empty pid would read as 0, and kill(0) signals the
- // test's own process group.
- fs.writeFileSync(path.join(bin,"omasnap"),'#!/bin/bash\nprintf "%s" "$$" > "$PIDFILE.tmp" && /usr/bin/mv "$PIDFILE.tmp" "$PIDFILE"\nexec sleep 30\n',{mode:0o755})
- const deadline=Date.now()+2000
- const editorPid=()=>{
-  const pid=Number(fs.readFileSync(pidFile,"utf8"))
-  assert.ok(Number.isInteger(pid)&&pid>1,`the editor wrote an invalid pid ${pid}`)
-  return pid
- }
- try {
-  const result=spawnSync("/usr/bin/bash",[helper,"edit-screenshot","100-1",rev],{env:{...process.env,HOME:temp,PATH:bin,PIDFILE:pidFile,NC_STORE:store},encoding:"utf8",timeout:5000,detached:true})
-  assert.equal(result.error,undefined);assert.equal(result.signal,null);assert.equal(result.status,0,result.stderr)
-  // The editor still runs in its own session: killing the timed launcher's
-  // process group (`timeout --kill-after=1s 5s`) must not kill the opened viewer.
-  while(!fs.existsSync(pidFile)&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20))
-  assert.ok(fs.existsSync(pidFile),"the editor never started")
-  try { process.kill(-result.pid,"SIGKILL") } catch(error) { if(error.code!=="ESRCH") throw error }
-  await new Promise(resolve=>setTimeout(resolve,30))
-  process.kill(editorPid(),0)
- } finally {
-  // Stop the stub editor before the temporary directory goes, also when an
-  // assertion failed.
-  while(!fs.existsSync(pidFile)&&Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,20))
-  // Never kill(0) here: a pid that is not valid already failed the test
-  // above. An editor that already ended is fine; any other error is logged,
-  // since a throw here would hide the assertion that failed.
-  const pid=fs.existsSync(pidFile)?Number(fs.readFileSync(pidFile,"utf8")):0
-  if(Number.isInteger(pid)&&pid>1) try { process.kill(pid,"SIGKILL") } catch(error) { if(error.code!=="ESRCH") console.error("could not stop the stub editor:",error) }
- }
+ await checkEditorLifetime(temp,bin,helper,store,rev)
 })
 
 // A click reads the archive one bounded line at a time: an archive far
@@ -1106,7 +1073,7 @@ test("the opener refuses a reply it cannot open as named, checking bytes in the 
 // Opening the copy must not delete it: the real opener's reply goes through
 // Service.qml's flow, whose removal is the helper's real `opened`, then the
 // panel's own `remove` bookkeeping.
-test("a click that opens the archived copy keeps the row and its copy; one that opens the original, or focuses the app in place of a missing copy, removes that row version only", t => {
+test("launching a viewer keeps the row and its image; focusing the app for a missing image removes only the clicked version", t => {
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),"notification-image-keep-"))
  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}))
  const p=pictureStore(temp),original=path.join(temp,"shot.png")
@@ -1188,13 +1155,13 @@ test("a click that opens the archived copy keeps the row and its copy; one that 
  const replaced=click("100-2",replace("100-2"))
  assert.equal(replaced.removed.length,0);assert.ok(fs.existsSync(unchangedCopy),"the newer row's copy was deleted")
  assert.deepEqual(keys(),["100-1","100-2","100-3"]);newer("100-2")
- // Opened again, unchanged: that version goes.
- assert.deepEqual(Array.from(click("100-2").removed),["100-2"])
- assert.equal(fs.existsSync(unchangedCopy),false);assert.deepEqual(keys(),["100-1","100-3"])
- // The same for the app focus in place of a missing copy.
+ // Even a zero exit from the opener cannot confirm display of the original.
+ assert.deepEqual(Array.from(click("100-2").removed),[])
+ assert.ok(fs.existsSync(unchangedCopy));assert.deepEqual(keys(),["100-1","100-2","100-3"])
+ // The confirmed app focus removes only the clicked revision.
  assert.equal(click("100-3",replace("100-3")).removed.length,0)
- assert.deepEqual(keys(),["100-1","100-3"]);newer("100-3")
- assert.deepEqual(Array.from(click("100-3").removed),["100-3"]);assert.deepEqual(keys(),["100-1"])
+ assert.deepEqual(keys(),["100-1","100-2","100-3"]);newer("100-3")
+ assert.deepEqual(Array.from(click("100-3").removed),["100-3"]);assert.deepEqual(keys(),["100-1","100-2"])
 })
 
 // The rewrite of the archive commits the removal: an image copy that cannot
@@ -1261,19 +1228,19 @@ test("a delayed action result belongs to the visit that started it; the archive 
  const first={},second={}
  // A delayed default action Foamy runs: the success names the first visit.
  const asked=focusService()
- asked.focusNotification({key:"100-1",app:"Vivaldi",revision:SHOWN},true,"",first)
+ asked.focusNotification({key:"100-1",app:"Vivaldi",revision:SHOWN,actionRevision:LIVE.revision},true,"",first,LIVE)
  assert.equal(asked.rowAction.phase,"asking");assert.equal(asked.rowAction.visit,first)
  asked.focusNotification({key:"100-2",app:"Vivaldi"},true,"",second)
  assert.equal(asked.rowAction.visit,first,"a click from another panel waits for the running action")
  asked.focusProc.running=false;asked.finishFocus(0,0,"invoked")
  assert.deepEqual(asked.completedVisits,[first]);assert.equal(asked.rowAction,null)
- // A delayed opener success: the opened row is removed and only the first visit closes.
- const opened=focusService();opened.foamyApproves=false
+ // A delayed picture launch closes only the first visit and keeps the row.
+ const opened=focusService();opened.sourceKind="stock"
  opened.focusNotification({key:"100-1",app:"omarchy-action",preview:"file:///s/images/100-1-preview.png",fileAction:"view-image",revision:SHOWN},true,"",first)
  assert.equal(opened.rowAction.phase,"opening")
  opened.focusProc.running=false;opened.finishFocus(0,0,"original "+SHOWN)
  assert.deepEqual(opened.completedVisits,[first])
- assert.deepEqual(Array.from(opened.openedProc.command),["helper","opened","100-1",SHOWN],"the opened row is removed")
+ assert.equal(opened.openedProc.running,false,"the picture remains in history")
  // A failure names the visit whose panel shows it.
  const failed=focusService()
  failed.focusNotification({key:"100-1",app:"Vivaldi"},false,"",first)

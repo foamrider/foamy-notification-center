@@ -95,26 +95,6 @@ enabled" message. Opening this panel does not enable it. Invalid values and
 save/read failures are shown in the panel. Back or Escape returns from Settings; dropdowns
 and numeric editors consume Escape first to cancel their edit.
 
-**Always-allowed commands** lists the commands you chose **Always allow** for
-in Foamy Notifications' approval prompt: a notification that carries one of
-them runs it on click without asking. Foamy's built-in commands come first,
-marked **Built in**: `omarchy-menu-keybindings`, `omarchy-shell shell toggle
-omarchy.network` and `omarchy menu summon setup.default.agent`, from Omarchy
-4.5's first-run notices. Each only opens a menu or a panel. The first-run
-notices that start `omarchy-update`, `omarchy-setup-security-fingerprint` or
-`omarchy-setup-git` in a terminal are not built in and ask, because these
-commands change the system (the first two after sudo authentication) or your
-Git settings; see Foamy Notifications' README. Each command shows exactly as
-the prompt showed it, one quoted argument per line, with every character
-outside printable ASCII as its code (for example `\u{E5}` for å), because
-letters of different scripts can look the same, and a space as `\u{20}`, so
-it stays visible where a long argument wraps. The trash button requests removal,
-including for a built-in command. The row stays visible until Foamy Notifications
-confirms the removal. The next click on that command asks for approval. The section only removes: Foamy owns the
-list (`approvedCommands`, `removeApprovedCommand`) and only its prompt adds to
-it or brings a removed built-in command back.
-The section shows only with a Foamy that approves commands (see below).
-
 Select the desktop language in **Omarchy → Setup → Language**. Existing widget `language` values are ignored.
 
 Set `useBrowserFavicons` on the widget entry to `true` (default) to show a
@@ -232,9 +212,9 @@ launcher, editor or any process they started is running. When all 16 are
 taken, **Edit** moves the oldest session that is no longer active and is
 older than a minute to `recovered-edits/<session>/session/`, unchanged. The
 launcher prefers Omasnap, then Tensaku. With neither editor
-installed, the picture opens in the viewer. Successfully opening a full-size
-picture or focusing the app dismisses only the clicked revision. Viewing a
-cached preview leaves its notification in history.
+installed, the picture opens in the viewer. Opening or editing a picture keeps
+its notification in history so you can try again if the viewer or editor fails
+after launch. Focusing the sending app dismisses only the clicked revision.
 
 You can switch between Omasnap's overlay and window with **W** and keep
 editing. When you press **Save**, Center checks the original's SHA-256
@@ -268,48 +248,29 @@ After a later **Edit** recovers that session, the file is in
 With Foamy Notifications, a notification it received in this shell keeps the
 popup's click and buttons here for 24 hours: the sender's own actions while the
 sender is live, and Omarchy click commands and `--action` buttons. Foamy holds
-them in memory and runs them (`centerActions`, `invokeCenterActionWithApproval`); the center
+them in memory and runs them (`centerActionsV2`, `invokeCenterActionV2`); the center
 only shows their labels and passes on which one was pressed (number keys 1–9 on
 the keyboard cursor's row). They are gone after a shell restart, 100 newer
 notifications, or 24 hours, and the row then falls back as below.
 
-Foamy runs an Omarchy click command or `--action` button only after you
-approved that exact command in its own prompt, also for a click here: the
-first time, Foamy checks its list and asks you to approve or cancel in the
-pop-up notification. The panel keeps your search and selection while Foamy
-checks the command or waits for your answer. A brief hint directs you to
-Notifications, whose approval prompt may appear on another monitor. Cancel
-leaves the entry in place. If Foamy reports that it handled the notification, the center
-removes the entry. After **Allow once**, the panel stays open because the
-peer reports handled keys before launch and does not identify the originating
-click. An immediate `invoked` reply closes the panel. If an
+Foamy runs an Omarchy click command or `--action` button on the first click,
+matching stock Omarchy. The center requests the exact live notification action
+through `invokeDefaultV2` or `invokeCenterActionV2`. The archived row and
+the live labels must have the same action revision. A replacement during a
+press keeps the row and refreshes its actions. If Foamy reports that it
+handled the notification, the center removes the entry. An `invoked` reply
+closes the panel. If an
 action request times out or returns an unknown reply, the panel stays open
 and explains that it could not confirm the outcome. A click or press belongs
 to the panel visit that made it: a late success closes only that visit, and
 a late error shows only there. A panel opened again since, or the panel on
 another monitor, stays as it is. The archive still changes when the result
-earns it, for example a row removed after its picture opened. The center asks Foamy to run a click or
-a button only when Foamy's latest `storeInfo` answer has `"commandApproval":
-true`, and only through `invokeDefaultWithApproval` and
-`invokeCenterActionWithApproval`, which only a Foamy with the prompt has. While
-Foamy changes (`peerChanged store`) or reports that it is not ready, the center
-forgets that answer and the buttons it read, and an answer that the Foamy it
-asked gives after that (about the source, the buttons, the list, a removal, a
-press or a click) counts for nothing, and a press that waited for it no longer
-blocks the next one. With an older Foamy it shows no
-buttons and a click uses the fixed picture opener or app focus, as for stock
-Omarchy; an older Foamy that replaced a newer one between two reads answers
-those calls with an error and runs nothing.
-
-The settings page lists the always-allowed commands as Foamy sends them. When
-Foamy says its list could not be read, the page says that no command is
-allowed. When the page itself cannot read Foamy's answer (no answer, or a reply
-with an entry the page cannot show or that does not say whether it is built
-in, an argument list Foamy's helper would reject, or more than 100 of your
-commands or 16 built-in ones), it says only that, never a shorter list: it
-does not know what Foamy allows. A command longer than 4,096 shown characters
-is cut with "…" and can still be removed. Foamy's other messages about the
-list (it is full, or a change could not be saved) show translated under it.
+earns it, for example a row removed after the sending app received focus. While Foamy
+changes (`peerChanged store`) or reports that it is not ready, the center
+forgets the buttons it read. A late answer from the replaced Foamy counts for
+nothing, and a press that waited for it no longer blocks the next one. An
+older Foamy cannot confirm ownership. Its sender actions stay unavailable.
+Fixed screenshot actions and the explicit **Focus the app** setting still work.
 
 Sender commands (`exec` and `execArgv`) are never replayed or kept in the archive.
 Custom screenshot editors work while their popup action is live; after expiry,
@@ -359,22 +320,22 @@ and an older Foamy without `storeInfo` is read at its legacy location. Dismissin
 or clearing here asks Foamy (`releaseHistory`, `releaseHistoryBefore`) to drop its
 copies; Foamy reports handled clicks with `foamy.notification-center.store
 handled` and in its journal, and tells the center to re-read with `peerChanged`
-(`store`, `preferences`, `actions`, or `approvals` for the always-allowed commands).
+(`store`, `preferences`, or `actions`).
 These calls are answered in-process.
 Changing the enabled plugin in `shell.json` re-resolves the source. There is no periodic archive polling;
 opening the panel also requests a fresh list. Reads which overlap newer events
 are retried, and duplicate filesystem events skip retention work.
 
-When Foamy Notifications is running (and states `commandApproval`), Auto clicks without pictures request the exact live
+When Foamy Notifications is running, Auto clicks without pictures request the exact live
 notification's default action, letting the browser or app open its own destination.
 Foamy keeps live browser callbacks available when popups expire, are hidden, or
 are silenced. Clicking those history entries can still open the original destination.
 Callbacks are limited to the newest 100 retained actions in the current shell
 session. Sender closure, history dismissal or clearing, disabling the center,
 and eviction release them. A browser or shell restart cannot restore old callbacks.
-Unavailable callbacks, older Foamy versions, and stock Omarchy Notifications
-fall back to the stock app-focus helper. No browser mappings are
-required for center clicks. Failed focus keeps the entry available with an error.
+Stock Omarchy and an explicit `unavailable` reply from Foamy use the app-focus
+helper. With an older Foamy daemon, choose **Focus the app**. Center clicks
+need no browser mappings. Failed focus keeps the entry available with an error.
 The center never extracts links from message text or replays archived commands.
 
 Text-only replacements reuse retained images and previews. Each plugin still owns
@@ -535,24 +496,8 @@ Card animations can be checked with `python3 tests/motion.py` (isolated Qt) or
 `FOAMY_TEST_DESKTOP=1 python3 tests/motion.py --desktop` (Wayland). Both use
 synthetic history.
 
-Stock compatibility can be checked without touching personal history:
-
-```sh
-node --test tests/*.test.js tests/*.test.cjs
-python3 -I -m unittest discover -s tests -p '*_test.py' -v
-bash tests/kit-check.sh
-python3 tests/browser-ui.py
-python3 tests/settings-ui.py
-python3 tests/settings-number.py
-python3 tests/settings-approvals.py
-python3 tests/images-ui.py
-python3 tests/panel-ui.py
-python3 tests/action-visits.py
-python3 tests/rtl-rows.py
-python3 tests/scrolling.py
-python3 tests/stock-runtime.py
-python3 tests/stock-runtime.py --custom
-```
+Run `tests/validate.sh` with a foamy-kit checkout. [tests/suite.sh](tests/suite.sh)
+lists the stock and Foamy service tests.
 
 These checks use a private D-Bus session and temporary home directory. The
 store and favicon tests run the helper as a process: `FOAMY_HELPER` (a JSON
