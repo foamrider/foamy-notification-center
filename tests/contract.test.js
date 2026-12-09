@@ -50,6 +50,27 @@ test('every subcommand prints exactly one JSON line', t => {
   assert.equal(f.out('opened', '1-1', 'a'.repeat(64)), '{"ok":true,"removed":false,"cleaned":true}\n')
 })
 
+test('the archive carries only valid action revisions and replaces the owner on update', t => {
+  const f = fixture(t)
+  const timestamp = Date.now()
+  const source = path.join(f.source, timestamp + '-1.json')
+  for (const actionRevision of ['first.Owner-1', '_'.repeat(128), undefined, '', 'x'.repeat(129), 'bad/name', 23]) {
+    fs.writeFileSync(source, JSON.stringify({ timestamp, app: 'Chat', actionRevision }))
+    f.out('sync')
+    const [row] = JSON.parse(f.out('list'))
+    const valid = actionRevision === 'first.Owner-1' || actionRevision === '_'.repeat(128)
+    assert.equal(row.actionRevision, valid ? actionRevision : undefined)
+    if (actionRevision === 'first.Owner-1') {
+      // An older Center already ingested these bytes and skipped the field.
+      const archive = JSON.parse(f.read('archive.jsonl'))
+      delete archive.actionRevision
+      fs.writeFileSync(f.file('archive.jsonl'), JSON.stringify(archive) + '\n')
+      f.out('sync')
+      assert.equal(JSON.parse(f.out('list'))[0].actionRevision, actionRevision)
+    }
+  }
+})
+
 test('failures print {"ok":false,"error":…} and exit 1; unknown commands exit 64 without output', t => {
   const f = fixture(t)
   for (const [args, error] of [

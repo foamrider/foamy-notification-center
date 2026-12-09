@@ -4,9 +4,15 @@
 
 var CRITICAL_URGENCY = 2
 
-// Foamy Notifications' `centerActions` reply: { key: [label, …] } for the
-// notifications whose buttons it can still press (in its memory, at most 24 h;
-// nothing about them is stored here). Anything malformed is dropped.
+function validActionRevision(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 && !/[^A-Za-z0-9._-]/.test(value)
+}
+
+// The archive and the live peer can deliver replacements in either order.
+function matchingActions(row, live) {
+  return row && live && validActionRevision(live.revision) && row.actionRevision === live.revision ? live : null
+}
+
 function parseLiveActions(text) {
   var out = {}
   var value = null
@@ -14,10 +20,15 @@ function parseLiveActions(text) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return out
   var keys = Object.keys(value).slice(0, 400)
   for (var i = 0; i < keys.length; i++) {
-    var labels = value[keys[i]]
-    if (!/^[0-9]+-[0-9]+$/.test(keys[i]) || !Array.isArray(labels) || labels.length === 0 || labels.length > 12) continue
-    if (!labels.every(function(label) { return typeof label === "string" && label.trim() !== "" })) continue
-    out[keys[i]] = labels.map(function(label) { return label.slice(0, 80) })
+    var live = value[keys[i]]
+    if (!/^[0-9]+-[0-9]+$/.test(keys[i]) || !live || !validActionRevision(live.revision)) continue
+    var labels = live.labels
+    if (!Array.isArray(labels) || labels.length > 12 || !labels.every(function(label) { return typeof label === "string" })) continue
+    // Keep each wire index even when its bounded label cannot be displayed.
+    out[keys[i]] = { revision: live.revision, labels: labels.map(function(label) {
+      var text = label.slice(0, 80)
+      return text.trim() ? text : ""
+    }) }
   }
   return out
 }
@@ -165,6 +176,7 @@ function stackRows(entries, expanded, filter, browserGrouping, identity) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    matchingActions: matchingActions,
     parseLiveActions: parseLiveActions,
     fileCommand: fileCommand,
     CRITICAL_URGENCY: CRITICAL_URGENCY,

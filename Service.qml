@@ -218,10 +218,8 @@ Item {
     return env
   }
 
-  // Buttons Foamy Notifications can still press for a notification it received
-  // live in this shell (its memory, at most 24 h): { key: [label, …] }. Only
-  // labels cross; Foamy runs the action, so nothing sender-chosen is stored or
-  // run here. Re-read when the panel opens and when Foamy says they changed.
+  // Live labels and opaque revisions belong to the peer. Only matching
+  // archived rows can offer them while that owner still holds the action.
   property var liveActions: ({})
   property bool liveActionsLoading: false
   property bool liveActionsAgain: false
@@ -236,7 +234,7 @@ Item {
     }
     liveActionsLoading = true
     var generation = peerGeneration
-    peer.call("foamy.notifications", "centerActions", [], function (ok, output) {
+    peer.call("foamy.notifications", "centerActionsV2", [], function (ok, output) {
       // The peer changed while this was asked: its answer counts for nothing
       // (distrustPeer already let a new question go).
       if (generation !== root.peerGeneration)
@@ -254,7 +252,8 @@ Item {
   // current one, so an answer for an action that ended or was dropped
   // changes nothing:
   //   phase       "pressing": a live button waits for Foamy's answer
-  //               "asking": invokeDefault runs in focusProc
+  //               "asking": the peer is asked to run the captured default
+  //               "probing": the peer only checks archive fallback eligibility
   //               "opening": the fixed image opener runs in focusProc
   //               "focusing": the app focus helper runs in focusProc
   //   visit       the panel visit that started it: only that visit closes
@@ -301,19 +300,17 @@ Item {
     }
   }
 
-  function pressAction(row, index, visit) {
+  function pressAction(row, index, visit, live) {
     if (row && row.fileAction === "screenshot-buttons") {
       if (index === 0 || index === 1)
         focusNotification(row, true, index === 1 ? "edit-screenshot" : "view-image", visit)
       return
     }
-    // distrustPeer and refreshLiveActions empty stale buttons, so a listed
-    // button belongs to the current Foamy instance.
-    if (rowAction !== null || !row || !/^[0-9]+-[0-9]+$/.test(String(row.key)) || !(index >= 0 && index < (liveActions[row.key] || []).length))
+    if (rowAction !== null || sourceKind !== "foamy" || !Model.matchingActions(row, live) || !/^[0-9]+-[0-9]+$/.test(String(row.key)) || !Number.isInteger(index) || !live.labels[index])
       return
     startRowAction("pressing", row, visit, "")
     var operation = rowAction
-    peer.call("foamy.notifications", "invokeCenterAction", [String(row.key), String(index)], function (ok, output) {
+    peer.call("foamy.notifications", "invokeCenterActionV2", [String(row.key), String(index), live.revision], function (ok, output) {
       // distrustPeer dropped this press: whatever the replaced Foamy did
       // with it says nothing here, and a press made since stays pressing.
       if (root.rowAction !== operation)
@@ -329,12 +326,16 @@ Item {
   // A successful invocation closes the panel. A later handled(keys) also
   // updates history.
   function finishLiveAction(result, operation) {
-    if (result === "invoked")
+    if (result === "stale")
+      root.refreshLiveActions()
+    else if (result === "invoked")
       root.focusCompleted(operation.visit)
     else if (result === "busy")
       actionFailed(operation, "This notification is already being opened. Try again.")
     else if (result === "unavailable")
       actionFailed(operation, "This action is no longer available.")
+    else if (result === "failed")
+      actionFailed(operation, "Could not start this notification action. Try again.")
     else if (result === "invalid")
       actionFailed(operation, "The notification action request was invalid.")
     else
@@ -347,7 +348,7 @@ Item {
     focusProc.running = true
   }
 
-  function focusNotification(row, useDefault, intent, visit) {
+  function focusNotification(row, useDefault, intent, visit, live) {
     if (rowAction !== null || !row || !/^([0-9]+-[0-9]+|stock-[A-Za-z0-9_-]{1,120})$/.test(String(row.key)))
       return
     if (useDefault === false) {
@@ -363,14 +364,15 @@ Item {
       return
     }
     // Rows imported from stock have no Foamy action identity.
-    if (sourceKind !== "foamy" || String(row.key).startsWith("stock-") || row.fileAction === "view-image") {
+    if (String(row.key).startsWith("stock-") || row.fileAction === "view-image" || (sourceKind === "stock" && !live)) {
       startRowAction("opening", row, visit, "")
       focusWithoutAction()
       return
     }
-    startRowAction("asking", row, visit, "")
-    // Probe the running daemon, not an installed plugin that may be disabled.
-    runFocusCommand(["omarchy-shell", "foamy.notifications", "invokeDefault", String(row.key)])
+    // An empty revision only asks whether the archived fallback is safe.
+    var owner = Model.matchingActions(row, live)
+    startRowAction(owner ? "asking" : "probing", row, visit, "")
+    runFocusCommand(["omarchy-shell", "foamy.notifications", "invokeDefaultV2", String(row.key), owner ? owner.revision : ""])
   }
 
   // Without a live action: an accepted archived picture opens with the fixed
@@ -410,7 +412,7 @@ Item {
   function finishFocus(exitCode, exitStatus, output) {
     const operation = rowAction
     const succeeded = exitCode === 0 && exitStatus === 0
-    if (operation.phase === "asking") {
+    if (operation.phase === "asking" || operation.phase === "probing") {
       // Whatever the replaced Foamy did with the click, it says nothing here:
       // no closing, no guidance, no fallback.
       if (operation.generation !== peerGeneration) {
@@ -425,7 +427,7 @@ Item {
         return
       }
       rowAction = null
-      finishLiveAction(result, operation)
+      finishLiveAction(operation.phase === "probing" && result === "invoked" ? "" : result, operation)
       return
     }
     const opening = operation.phase === "opening"

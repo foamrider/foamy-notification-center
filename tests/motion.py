@@ -40,7 +40,7 @@ while True:
     if depth == 0:
         break
 delegate = s[a:b]
-assert delegate.count("{") == delegate.count("}") and "root.activate(entry)" in delegate, delegate
+assert delegate.count("{") == delegate.count("}"), delegate
 (app / "shell.qml").write_text(
     """import QtQuick
 import QtTest

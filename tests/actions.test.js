@@ -9,6 +9,7 @@ const Model = require("./qml-process.cjs").loadJs("Model.js")
 const helper = require("./helper.cjs")
 // The revision of a row as the panel shows it (`list` and `watch` give one).
 const SHOWN = "0123456789abcdef".repeat(4)
+const LIVE = {revision: "sender-1", labels: []}
 
 const panel = fs.readFileSync(path.join(__dirname, "../Panel.qml"), "utf8")
 const start = panel.indexOf("  function activate(")
@@ -158,7 +159,7 @@ test("a confirmed unavailable default focuses the app, and an invoked default co
   const row = { key: "100-1", app: "Vivaldi", revision: SHOWN }
   const state = focusService()
   state.focusNotification(row)
-  assert.deepEqual(Array.from(state.focusProc.command), ["timeout", "--kill-after=1s", "5s", "omarchy-shell", "foamy.notifications", "invokeDefault", row.key])
+  assert.deepEqual(Array.from(state.focusProc.command), ["timeout", "--kill-after=1s", "5s", "omarchy-shell", "foamy.notifications", "invokeDefaultV2", row.key, ""])
   state.focusProc.running = false
   state.finishFocus(0, 0, "unavailable")
   assert.deepEqual(Array.from(state.focusProc.command), ["timeout", "--kill-after=1s", "5s", "bash", "/plugin/bin/focus-notification-app", "/omarchy", row.app])
@@ -166,7 +167,7 @@ test("a confirmed unavailable default focuses the app, and an invoked default co
   state.finishFocus(0, 0, "")
   assert.equal(state.completed, 1)
   const live = focusService()
-  live.focusNotification(row)
+  live.focusNotification({...row, actionRevision: LIVE.revision}, true, "", null, LIVE)
   live.focusProc.running = false
   live.finishFocus(0, 0, "invoked")
   assert.equal(live.completed, 1)
@@ -176,7 +177,7 @@ test("a confirmed unavailable default focuses the app, and an invoked default co
 test("an inconclusive default never starts the picture or app fallback", () => {
   for (const preview of ["", "file:///s/images/100-1-preview.png"]) {
     for (const [code, status, reply] of [[124, 0, ""], [1, 0, "unavailable"], [0, 1, "invoked"], [0, 0, ""],
-        [0, 0, "Target not found."], [0, 0, "Function not found."], [0, 0, "unexpected"]]) {
+        [0, 0, "invoked"], [0, 0, "Target not found."], [0, 0, "Function not found."], [0, 0, "unexpected"]]) {
       const state = focusService()
       state.focusNotification({ key: "100-1", app: "Vivaldi", preview, revision: SHOWN })
       state.focusProc.running = false
@@ -214,7 +215,7 @@ test("a click's reply from a replaced Foamy counts for nothing",()=>{
   assert.equal(state.focusProc.running,false,output)
   assert.equal(state.completed,0,output);assert.equal(state.focusError,"",output);assert.equal(state.rowAction,null,output)
   // The next click asks under the new generation and counts again.
-  state.focusNotification({key:"100-1",app:"Vivaldi"})
+  state.focusNotification({key:"100-1",app:"Vivaldi",actionRevision:LIVE.revision},true,"",null,LIVE)
   state.focusProc.running=false;state.finishFocus(0,0,"invoked")
   assert.equal(state.completed,1,output)
  }
@@ -240,7 +241,7 @@ test("a failed launch retains the row and a subsequent focus can run",()=>{
  const state=focusService()
  state.focusProc=processFixture(serviceSource,"focusProc",state,{focusOutput:{text:""}})
  state.focusNotification({key:"100-1",app:"Vivaldi"})
- assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefault","100-1"])
+ assert.deepEqual(Array.from(state.focusProc.command),["timeout","--kill-after=1s","5s","omarchy-shell","foamy.notifications","invokeDefaultV2","100-1",""])
  // With no exited() the failed launch still settles and never starts a fallback.
  state.focusProc.failStart()
  assert.equal(state.focusProc.launched,false)
@@ -302,7 +303,7 @@ test("live sender actions win for other pictures and their expired rows use the 
  const copy="/state with spaces/images/100-1-preview.png"
  for (const [fileAction, intent] of [["", "view-image"], ["arbitrary command", "view-image"]]) {
   const row = {key:"100-1",app:"omarchy-action",file:"/tmp/image with spaces.png",preview:"file://"+copy,fileAction,execArgv:'["unsafe"]',revision:SHOWN}
-  const live = focusService(); live.focusNotification(row)
+  const live = focusService(); live.focusNotification({...row, actionRevision: LIVE.revision}, true, "", null, LIVE)
   live.focusProc.running=false; live.finishFocus(0,0,"invoked")
   assert.equal(live.completed,1); assert.equal(live.removed.length,0)
   const expired = focusService(); expired.focusNotification(row)
@@ -1227,7 +1228,7 @@ test("a delayed action result belongs to the visit that started it; the archive 
  const first={},second={}
  // A delayed default action Foamy runs: the success names the first visit.
  const asked=focusService()
- asked.focusNotification({key:"100-1",app:"Vivaldi",revision:SHOWN},true,"",first)
+ asked.focusNotification({key:"100-1",app:"Vivaldi",revision:SHOWN,actionRevision:LIVE.revision},true,"",first,LIVE)
  assert.equal(asked.rowAction.phase,"asking");assert.equal(asked.rowAction.visit,first)
  asked.focusNotification({key:"100-2",app:"Vivaldi"},true,"",second)
  assert.equal(asked.rowAction.visit,first,"a click from another panel waits for the running action")

@@ -46,6 +46,7 @@
   "This action is no longer available.": "Denne handlingen er ikke lenger tilgjengelig.",
   "Silencing and snooze changes apply only to this session. Check the notification settings file and reload the service.": "Endringer i demping og slumring gjelder bare for denne økten. Sjekk filen med varslingsinnstillingene og last inn tjenesten på nytt.",
   "The notification action request was invalid.": "Forespørselen om å utføre varslingshandlingen var ugyldig.",
+  "Could not start this notification action. Try again.": "Kunne ikke starte varslingshandlingen. Prøv igjen.",
   "Could not confirm whether the notification action ran.": "Kunne ikke bekrefte om varslingshandlingen ble utført.",
   "Could not identify the sending app.": "Fant ikke appen som sendte varselet.",
   "Could not edit the screenshot. No saved preview is available.": "Kunne ikke redigere skjermbildet. Ingen lagret forhåndsvisning er tilgjengelig.",

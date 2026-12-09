@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Effects
@@ -27,11 +28,16 @@ Item {
   property color foreground: Commons.Color.foreground
   property string fontFamily: FoamyStyle.fontFamily
   // Labels of the buttons Foamy Notifications can still press (untrusted text).
+  property var live: null
   property var actions: []
+  readonly property var target: ({
+      entry: entry,
+      live: live
+    })
   property bool actionsEnabled: true
   property string actionError: ""
-  signal clicked
-  signal actionRequested(int index)
+  signal clicked(var row, var owner)
+  signal actionRequested(var row, int index, var owner)
   signal removeRequested
   // A click: the pointer takes the cursor from the keys.
   signal pointerUsed
@@ -111,6 +117,9 @@ Item {
       radius: FoamyStyle.radius
     }
     MouseArea {
+      property var pressedTarget: null
+      onPressed: pressedTarget = root.target
+      onCanceled: pressedTarget = null
       anchors.fill: parent
       cursorShape: Qt.PointingHandCursor
       acceptedButtons: Qt.LeftButton | Qt.RightButton
@@ -119,7 +128,8 @@ Item {
         if (mouse.button === Qt.RightButton)
           root.removeRequested()
         else
-          root.clicked()
+          root.clicked(pressedTarget.entry, pressedTarget.live)
+        pressedTarget = null
       }
     }
     Column {
@@ -189,37 +199,45 @@ Item {
     GridLayout {
       id: footer
       objectName: "notificationRowActions"
-      visible: root.actions.length > 0
+      readonly property var slots: root.actions.map((label, index) => label ? index : -1).filter(index => index >= 0)
+      visible: slots.length > 0
       anchors.left: parent.left
       anchors.leftMargin: root.groupCritical ? Style.space(3) : 1
       anchors.right: parent.right
       anchors.rightMargin: 1
       anchors.bottom: parent.bottom
       anchors.bottomMargin: 1 + root.feedbackSpace
-      columns: Math.min(2, root.actions.length)
+      columns: Math.min(2, slots.length)
       columnSpacing: 0
       rowSpacing: 0
       uniformCellWidths: true
       Repeater {
-        model: root.actions
+        model: root.actions.length
         Controls.AbstractButton {
           id: actionButton
           required property int index
-          required property string modelData
+          readonly property int visibleIndex: footer.slots.indexOf(index)
+          readonly property string label: root.actions[index] || ""
+          property var pressedTarget: null
+          onPressed: pressedTarget = root.target
+          onCanceled: pressedTarget = null
           objectName: "notificationRowAction"
+          visible: visibleIndex >= 0
           Layout.fillWidth: true
           Layout.minimumWidth: 0
           Layout.preferredWidth: 1
-          Layout.columnSpan: index === root.actions.length - 1 && index % 2 === 0 ? footer.columns : 1
+          Layout.columnSpan: visibleIndex === footer.slots.length - 1 && visibleIndex % 2 === 0 ? footer.columns : 1
           // With the keyboard cursor on the row, the number key that presses it leads the label.
-          text: root.hasCursor && index < 9 ? FoamyI18n.number(index + 1) + "  " + modelData : modelData
+          text: root.hasCursor && index < 9 ? FoamyI18n.number(index + 1) + "  " + label : label
           enabled: root.actionsEnabled
           hoverEnabled: true
           implicitHeight: Math.max(Style.space(32), actionLabel.implicitHeight + Style.space(12))
-          Accessible.name: modelData
+          Accessible.name: label
           onClicked: {
             root.pointerUsed()
-            root.actionRequested(index)
+            const target = pressedTarget || root.target
+            pressedTarget = null
+            root.actionRequested(target.entry, index, target.live)
           }
           background: Rectangle {
             color: frame.actionFillFor(actionButton.hovered)
@@ -230,7 +248,7 @@ Item {
               color: Util.alpha(root.foreground, 0.12)
             }
             Rectangle {
-              visible: actionButton.index % 2 === 1
+              visible: actionButton.visibleIndex % 2 === 1
               anchors.left: parent.left
               width: 1
               height: parent.height

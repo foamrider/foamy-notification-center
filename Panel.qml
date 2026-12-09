@@ -726,28 +726,37 @@ Ui.Panel {
     } else if (row.kind === "header") {
       if (row.group.entries.length > 1)
         toggleGroup(row.group.key)
-    } else
-      activate(row.entry)
+    } else {
+      const card = cursorCard()
+      if (card)
+        activate(card.entry, card.live)
+    }
   }
 
   // --------------------------------------------------------------- activating
 
-  function activate(row) {
+  function activate(row, live) {
     if (!row || clickAction === "Nothing")
       return
     if (store)
-      store.focusNotification(row, clickAction === "Auto", "", root.actionVisit)
+      store.focusNotification(row, clickAction === "Auto", "", root.actionVisit, live)
   }
 
   // A button Foamy Notifications can still press (number keys on the cursor's row).
-  function pressAction(row, index) {
+  function pressAction(row, index, live) {
     if (store)
-      store.pressAction(row, index, root.actionVisit)
+      store.pressAction(row, index, root.actionVisit, live)
+  }
+  function cursorCard() {
+    if (!rowsCurrent || cursorOnSettings || cursorIndex < 0 || cursorIndex >= rows.length || rows[cursorIndex].kind !== "message")
+      return null
+    var item = list ? list.itemAtIndex(cursorIndex) : null
+    return item && !item.retired && item.rowId === rows[cursorIndex].id ? item.card : null
   }
   function pressCursorAction(index) {
-    if (!rowsCurrent || cursorOnSettings || cursorIndex < 0 || cursorIndex >= rows.length || rows[cursorIndex].kind !== "message")
-      return
-    pressAction(rows[cursorIndex].entry, index)
+    var card = cursorCard()
+    if (card && card.actions[index])
+      pressAction(card.entry, index, card.live)
   }
 
   // ---------------------------------------------------------------- lifecycle
@@ -1183,6 +1192,7 @@ Ui.Panel {
 
                 delegate: Item {
                   id: delegateRoot
+                  readonly property alias card: rowLoader.item
                   required property string rowId
                   // Qt can deliver removal after the source map has already advanced.
                   property var retainedData: null
@@ -1302,12 +1312,15 @@ Ui.Panel {
                       onPointerHovered: function (scenePosition) {
                         root.pointerHovered(scenePosition)
                       }
-                      actions: entry.fileAction === "screenshot-buttons" ? [root.tr("Open"), root.tr("Edit")] : root.store && root.store.liveActions[entry.key] ? root.store.liveActions[entry.key] : []
+                      live: Model.matchingActions(entry, root.store ? root.store.liveActions[entry.key] : null)
+                      actions: entry.fileAction === "screenshot-buttons" ? [root.tr("Open"), root.tr("Edit")] : live ? live.labels : []
                       actionError: root.actionFeedback && root.actionFeedback.key === entry.key && root.actionFeedback.revision === (entry.revision || "") ? root.tr(root.actionFeedback.message) : ""
                       actionsEnabled: !!root.store && !root.store.pressingAction
-                      onClicked: root.activate(entry)
-                      onActionRequested: function (index) {
-                        root.pressAction(entry, index)
+                      onClicked: function (row, owner) {
+                        root.activate(row, owner)
+                      }
+                      onActionRequested: function (row, index, owner) {
+                        root.pressAction(row, index, owner)
                       }
                       onRemoveRequested: root.remove(entry.key)
                     }

@@ -248,14 +248,16 @@ After a later **Edit** recovers that session, the file is in
 With Foamy Notifications, a notification it received in this shell keeps the
 popup's click and buttons here for 24 hours: the sender's own actions while the
 sender is live, and Omarchy click commands and `--action` buttons. Foamy holds
-them in memory and runs them (`centerActions`, `invokeCenterAction`); the center
+them in memory and runs them (`centerActionsV2`, `invokeCenterActionV2`); the center
 only shows their labels and passes on which one was pressed (number keys 1–9 on
 the keyboard cursor's row). They are gone after a shell restart, 100 newer
 notifications, or 24 hours, and the row then falls back as below.
 
 Foamy runs an Omarchy click command or `--action` button on the first click,
 matching stock Omarchy. The center requests the exact live notification action
-through `invokeDefault` or `invokeCenterAction`. If Foamy reports that it
+through `invokeDefaultV2` or `invokeCenterActionV2`. The archived row and
+the live labels must have the same action revision. A replacement during a
+press keeps the row and refreshes its actions. If Foamy reports that it
 handled the notification, the center removes the entry. An `invoked` reply
 closes the panel. If an
 action request times out or returns an unknown reply, the panel stays open
@@ -266,8 +268,9 @@ another monitor, stays as it is. The archive still changes when the result
 earns it, for example a row removed after the sending app received focus. While Foamy
 changes (`peerChanged store`) or reports that it is not ready, the center
 forgets the buttons it read. A late answer from the replaced Foamy counts for
-nothing, and a press that waited for it no longer blocks the next one. With
-an older Foamy, the center uses the fixed picture opener or app focus.
+nothing, and a press that waited for it no longer blocks the next one. An
+older Foamy cannot confirm ownership. Its sender actions stay unavailable.
+Fixed screenshot actions and the explicit **Focus the app** setting still work.
 
 Sender commands (`exec` and `execArgv`) are never replayed or kept in the archive.
 Custom screenshot editors work while their popup action is live; after expiry,
@@ -330,9 +333,9 @@ are silenced. Clicking those history entries can still open the original destina
 Callbacks are limited to the newest 100 retained actions in the current shell
 session. Sender closure, history dismissal or clearing, disabling the center,
 and eviction release them. A browser or shell restart cannot restore old callbacks.
-Unavailable callbacks, older Foamy versions, and stock Omarchy Notifications
-fall back to the stock app-focus helper. No browser mappings are
-required for center clicks. Failed focus keeps the entry available with an error.
+Stock Omarchy and an explicit `unavailable` reply from Foamy use the app-focus
+helper. With an older Foamy daemon, choose **Focus the app**. Center clicks
+need no browser mappings. Failed focus keeps the entry available with an error.
 The center never extracts links from message text or replays archived commands.
 
 Text-only replacements reuse retained images and previews. Each plugin still owns

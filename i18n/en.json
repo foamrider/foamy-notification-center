@@ -46,6 +46,7 @@
   "This action is no longer available.": "This action is no longer available.",
   "Silencing and snooze changes apply only to this session. Check the notification settings file and reload the service.": "Silencing and snooze changes apply only to this session. Check the notification settings file and reload the service.",
   "The notification action request was invalid.": "The notification action request was invalid.",
+  "Could not start this notification action. Try again.": "Could not start this notification action. Try again.",
   "Could not confirm whether the notification action ran.": "Could not confirm whether the notification action ran.",
   "Could not identify the sending app.": "Could not identify the sending app.",
   "Could not edit the screenshot. No saved preview is available.": "Could not edit the screenshot. No saved preview is available.",

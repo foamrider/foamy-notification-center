@@ -1,4 +1,4 @@
-// Buttons Foamy Notifications can still press: only labels cross into the
+// Live labels and opaque owner tokens cross into the
 // center, which never stores or runs a sender's command (marketplace #9099).
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -29,41 +29,80 @@ function service(answers, held) {
   return { state, calls, events }
 }
 
-test('Foamy\'s reply is validated: exact keys, a few plain labels', () => {
-  assert.deepEqual(plain(Model.parseLiveActions('{"10-1":["View in Zendesk","Mark as read"]}')), { '10-1': ['View in Zendesk', 'Mark as read'] })
-  for (const bad of ['', 'nope', '[]', '{"../x":["a"]}', '{"10-1":[]}', '{"10-1":[1]}', '{"10-1":[" "]}', '{"10-1":"a"}',
-    JSON.stringify({ '10-1': Array(13).fill('a') })]) assert.deepEqual(plain(Model.parseLiveActions(bad)), {}, bad)
-  assert.equal(Model.parseLiveActions(JSON.stringify({ '10-1': ['x'.repeat(200)] }))['10-1'][0].length, 80)
-  // A huge reply is cut to 400 notifications.
-  const many = Object.fromEntries(Array.from({ length: 401 }, (_, i) => [`${i + 1}-1`, ['View']]))
+const owner = (...labels) => ({revision: 'r1', labels})
+const reply = (...labels) => JSON.stringify({'10-1': owner(...labels)})
+
+function press(state, key, index, visit) {
+  state.pressAction({key, actionRevision: 'r1'}, index, visit, state.liveActions[key])
+}
+
+test('the peer snapshot accepts default-only owners and bounds tokens, keys and labels', () => {
+  const parse = value => plain(Model.parseLiveActions(JSON.stringify({'10-1': value})))
+  for (const labels of [[], ['View', 'Mark as read']])
+    assert.deepEqual(parse(owner(...labels)), {'10-1': owner(...labels)})
+  for (const revision of [null, 1, '', 'bad/revision', 'bad\n', 'x'.repeat(129)])
+    assert.deepEqual(parse({revision, labels: []}), {})
+  for (const bad of [null, ['legacy label'], owner(1), owner(...Array(13).fill('a'))])
+    assert.deepEqual(parse(bad), {})
+  for (const invalid of ['', 'nope', '[]', JSON.stringify({'../x': owner('View')})])
+    assert.deepEqual(plain(Model.parseLiveActions(invalid)), {})
+  assert.equal(parse(owner('x'.repeat(200)))['10-1'].labels[0].length, 80)
+  const many = Object.fromEntries(Array.from({ length: 401 }, (_, i) => [`${i + 1}-1`, owner('View')]))
   assert.equal(Object.keys(Model.parseLiveActions(JSON.stringify(many))).length, 400)
 })
 
 test('labels are read from Foamy, never from the archive', () => {
-  const { state, calls } = service({ centerActions: '{"10-1":["Mark as read"]}' })
+  const { state, calls } = service({ centerActionsV2: reply('Mark as read') })
   state.refreshLiveActions()
-  assert.deepEqual(calls, [['foamy.notifications', 'centerActions', []]])
-  assert.deepEqual(plain(state.liveActions), { '10-1': ['Mark as read'] })
+  assert.deepEqual(calls, [['foamy.notifications', 'centerActionsV2', []]])
+  assert.deepEqual(plain(state.liveActions), { '10-1': owner('Mark as read') })
   state.sourceKind = 'stock'; state.refreshLiveActions()
   assert.deepEqual(plain(state.liveActions), {}); assert.equal(calls.length, 1)
 })
 
 test('a button press is delegated to Foamy by key and index', () => {
-  const { state, calls, events } = service({ centerActions: '{"10-1":["View","Mark as read"]}', invokeCenterAction: 'invoked' })
+  const { state, calls, events } = service({ centerActionsV2: reply('   ', 'Mark as read'), invokeCenterActionV2: 'invoked' })
   state.refreshLiveActions()
-  state.pressAction({ key: '10-1' }, 2); state.pressAction({ key: '../x' }, 0); state.pressAction({ key: '11-1' }, 0)
+  assert.deepEqual(plain(state.liveActions['10-1']), owner('', 'Mark as read'))
+  press(state, '10-1', 0); press(state, '10-1', 2); press(state, '../x', 0); press(state, '11-1', 0)
   assert.equal(calls.length, 1, 'only listed buttons are pressed')
-  state.pressAction({ key: '10-1' }, 1)
-  assert.deepEqual(calls[1], ['foamy.notifications', 'invokeCenterAction', ['10-1', '1']])
+  press(state, '10-1', 1)
+  assert.deepEqual(calls[1], ['foamy.notifications', 'invokeCenterActionV2', ['10-1', '1', 'r1']])
   assert.deepEqual(events, ['completed']); assert.equal(state.focusError, '')
 })
 
+test('a refresh between press and dispatch cannot redirect the clicked index', () => {
+  const held = [], {state, calls, events} = service({}, held)
+  state.refreshLiveActions(); held.shift()(true, reply('Reply'))
+  const row = {key: '10-1', actionRevision: 'r1'}, captured = state.liveActions[row.key]
+  const newer = JSON.stringify({'10-1': {revision: 'r2', labels: ['Reply']}})
+  state.refreshLiveActions(); held.shift()(true, newer)
+  state.pressAction(row, 0, null, captured)
+  assert.deepEqual(calls.at(-1)[2], ['10-1', '0', 'r1'])
+  held.shift()(true, 'stale')
+  assert.deepEqual(events, []); assert.equal(state.focusError, '')
+  assert.equal(calls.at(-1)[1], 'centerActionsV2')
+  held.shift()(true, newer)
+  state.pressAction({...row, actionRevision: 'r2'}, 0, null, state.liveActions[row.key])
+  assert.deepEqual(calls.at(-1)[2], ['10-1', '0', 'r2'])
+  held.shift()(true, 'invoked')
+  assert.deepEqual(events, ['completed'])
+})
+
 test('an action that expired meanwhile says so and refreshes the buttons', () => {
-  const { state, calls, events } = service({ centerActions: '{"10-1":["Mark as read"]}', invokeCenterAction: 'unavailable' })
+  const { state, calls, events } = service({ centerActionsV2: reply('Mark as read'), invokeCenterActionV2: 'unavailable' })
   state.refreshLiveActions()
-  state.pressAction({ key: '10-1' }, 0)
+  press(state, '10-1', 0)
   assert.equal(state.focusError, 'This action is no longer available.')
-  assert.deepEqual(events, []); assert.equal(calls.at(-1)[1], 'centerActions')
+  assert.deepEqual(events, []); assert.equal(calls.at(-1)[1], 'centerActionsV2')
+})
+
+test('a refused action keeps the visit open and reports that it did not start', () => {
+  const {state, events} = service({centerActionsV2: reply('Reply'), invokeCenterActionV2: 'failed'})
+  state.refreshLiveActions()
+  press(state, '10-1', 0)
+  assert.deepEqual(events, [])
+  assert.equal(state.focusError, 'Could not start this notification action. Try again.')
 })
 
 test('one press and one refresh run at a time; a busy press says so and refreshes', () => {
@@ -72,25 +111,25 @@ test('one press and one refresh run at a time; a busy press says so and refreshe
   const count = method => calls.filter(call => call[1] === method).length
   // Refreshes asked for while one runs become exactly one more refresh.
   state.refreshLiveActions(); state.refreshLiveActions(); state.refreshLiveActions(); state.refreshLiveActions()
-  assert.equal(count('centerActions'), 1)
-  held.shift()(true, '{"10-1":["View"]}')
-  assert.equal(count('centerActions'), 2)
-  held.shift()(true, '{"10-1":["View"]}')
-  assert.equal(count('centerActions'), 2)
+  assert.equal(count('centerActionsV2'), 1)
+  held.shift()(true, reply('View'))
+  assert.equal(count('centerActionsV2'), 2)
+  held.shift()(true, reply('View'))
+  assert.equal(count('centerActionsV2'), 2)
   // A second press before Foamy answers, or a press while a focus runs, does nothing.
   state.rowAction = { phase: 'asking', visit: null }
-  state.pressAction({ key: '10-1' }, 0)
-  assert.equal(count('invokeCenterAction'), 0)
+  press(state, '10-1', 0)
+  assert.equal(count('invokeCenterActionV2'), 0)
   state.rowAction = null
-  state.pressAction({ key: '10-1' }, 0); state.pressAction({ key: '10-1' }, 0)
-  assert.equal(count('invokeCenterAction'), 1)
+  press(state, '10-1', 0); press(state, '10-1', 0)
+  assert.equal(count('invokeCenterActionV2'), 1)
   held.shift()(true, 'busy')
   assert.equal(state.focusError, 'This notification is already being opened. Try again.')
-  assert.equal(count('centerActions'), 3)
+  assert.equal(count('centerActionsV2'), 3)
   // Once Foamy answered, the next press goes through.
-  held.shift()(true, '{"10-1":["View"]}')
-  state.pressAction({ key: '10-1' }, 0)
-  assert.equal(count('invokeCenterAction'), 2)
+  held.shift()(true, reply('View'))
+  press(state, '10-1', 0)
+  assert.equal(count('invokeCenterActionV2'), 2)
 })
 
 // Foamy replaced while a press waits: the new Foamy may take a press at once,
@@ -98,19 +137,19 @@ test('one press and one refresh run at a time; a busy press says so and refreshe
 test('a press waiting on a replaced Foamy lets the next press go and its answer counts for nothing', () => {
   const held = []
   const { state, calls, events } = service({}, held)
-  const presses = () => calls.filter(call => call[1] === 'invokeCenterAction').length
-  state.refreshLiveActions(); held.shift()(true, '{"10-1":["View"]}')
-  state.pressAction({ key: '10-1' }, 0)
+  const presses = () => calls.filter(call => call[1] === 'invokeCenterActionV2').length
+  state.refreshLiveActions(); held.shift()(true, reply('View'))
+  press(state, '10-1', 0)
   const stale = held.shift()
   state.distrustPeer()
   assert.equal(state.pressingAction, false)
-  state.refreshLiveActions(); held.shift()(true, '{"10-1":["View"]}')
-  state.pressAction({ key: '10-1' }, 0)
+  state.refreshLiveActions(); held.shift()(true, reply('View'))
+  press(state, '10-1', 0)
   assert.equal(presses(), 2); assert.equal(state.pressingAction, true)
   stale(true, 'invoked')
   assert.equal(state.pressingAction, true, 'the old answer does not end the new press')
   assert.deepEqual(events, []); assert.equal(state.focusError, '')
-  state.pressAction({ key: '10-1' }, 0)
+  press(state, '10-1', 0)
   assert.equal(presses(), 2, 'one press at a time')
   held.shift()(true, 'invoked')
   assert.deepEqual(events, ['completed']); assert.equal(state.pressingAction, false)
@@ -118,7 +157,7 @@ test('a press waiting on a replaced Foamy lets the next press go and its answer 
 
 // A Foamy that is changing or not ready gets no clicks or presses.
 function sourceService(storeInfo, held) {
-  const f = service({ centerActions: '{"10-1":["Mark as read"]}', invokeCenterAction: 'invoked', storeInfo }, held)
+  const f = service({ centerActionsV2: reply('Mark as read'), invokeCenterActionV2: 'invoked', storeInfo }, held)
   const { state } = f
   Object.assign(state, { sourceInfo: {}, retries: 0, used: [], sourceRetry: { restart() { state.retries++ } },
     useSource(kind, info) { state.used.push(kind); state.sourceKind = kind; state.sourceInfo = info } })
@@ -126,14 +165,14 @@ function sourceService(storeInfo, held) {
     const start = source.indexOf(`  function ${name}(`)
     vm.runInContext(source.slice(start, source.indexOf('\n  }', start) + 4), state)
   }
-  state.liveActions = { '10-1': ['Mark as read'] }
+  state.liveActions = { '10-1': owner('Mark as read') }
   return f
 }
 test('a ready Foamy is used without an extra capability flag; changing and unavailable peers are not', () => {
   const ready = JSON.stringify({ layout: 'foamy-files', version: 2, ready: true, popups: '/p', history: '/h', handled: '/x', state: '/s' })
   const fresh = sourceService(ready)
   fresh.state.resolveSource()
-  assert.equal(fresh.state.sourceKind, 'foamy'); assert.deepEqual(plain(fresh.state.liveActions), { '10-1': ['Mark as read'] })
+  assert.equal(fresh.state.sourceKind, 'foamy'); assert.deepEqual(plain(fresh.state.liveActions), { '10-1': owner('Mark as read') })
   for (const [why, answer] of [
     ['not ready', JSON.stringify({ layout: 'foamy-files', version: 2, ready: false })],
     ['no answer', undefined],
@@ -142,7 +181,7 @@ test('a ready Foamy is used without an extra capability flag; changing and unava
     state.sourceKind = 'foamy'
     state.resolveSource()
     assert.deepEqual(plain(state.liveActions), {}, why)
-    state.pressAction({ key: '10-1' }, 0)
+    press(state, '10-1', 0)
     assert.ok(!calls.some(call => call[1].startsWith('invoke')), why)
   }
   // An answer about the buttons that arrives after the peer changed counts for nothing.
@@ -150,7 +189,7 @@ test('a ready Foamy is used without an extra capability flag; changing and unava
   const late = service({}, held)
   late.state.refreshLiveActions()
   late.state.sourceKind = 'stock'
-  held.shift()(true, '{"10-1":["Mark as read"]}')
+  held.shift()(true, reply('Mark as read'))
   assert.deepEqual(plain(late.state.liveActions), {})
 })
 
@@ -158,13 +197,13 @@ test('a button with an inconclusive outcome stays available and reports the unce
   for (const [ok, output] of [[false, 'unavailable'], [true, ''], [true, 'unexpected']]) {
     const held = [], { state, calls, events } = service({}, held)
     state.refreshLiveActions()
-    held.shift()(true, '{"10-1":["View"]}')
-    state.pressAction({ key: '10-1' }, 0)
+    held.shift()(true, reply('View'))
+    press(state, '10-1', 0)
     held.shift()(ok, output)
     assert.deepEqual(events, [])
     assert.equal(state.focusError, 'Could not confirm whether the notification action ran.')
-    assert.deepEqual(plain(state.liveActions), { '10-1': ['View'] })
-    assert.deepEqual(calls.map(call => call[1]), ['centerActions', 'invokeCenterAction'])
+    assert.deepEqual(plain(state.liveActions), { '10-1': owner('View') })
+    assert.deepEqual(calls.map(call => call[1]), ['centerActionsV2', 'invokeCenterActionV2'])
   }
 })
 
@@ -205,16 +244,16 @@ test('a late reply from a replaced Foamy changes nothing', () => {
     const held = [], { state, calls } = sourceService(undefined, held)
     state.resolveSource(); answer(held, calls, 'storeInfo', true, ready)
     state.resolveSource(); answer(held, calls, 'storeInfo', true, ready)
-    answer(held, calls, 'centerActions', true, '{"10-1":["Old label"]}')
+    answer(held, calls, 'centerActionsV2', true, reply('Old label'))
     assert.deepEqual(plain(state.liveActions), {})
-    answer(held, calls, 'centerActions', true, '{"10-1":["New label"]}')
-    assert.deepEqual(plain(state.liveActions), { '10-1': ['New label'] })
+    answer(held, calls, 'centerActionsV2', true, reply('New label'))
+    assert.deepEqual(plain(state.liveActions), { '10-1': owner('New label') })
     // No question waits for an answer that will never count.
     assert.equal(calls.filter(call => !call.answered).length, 0)
     // A press the replaced Foamy answers late shows nothing, and the next one goes.
-    state.pressAction({ key: '10-1' }, 0)
+    press(state, '10-1', 0)
     state.resolveSource(); answer(held, calls, 'storeInfo', true, ready)
-    answer(held, calls, 'invokeCenterAction', true, 'invoked')
+    answer(held, calls, 'invokeCenterActionV2', true, 'invoked')
     assert.equal(state.focusError, ''); assert.equal(state.pressingAction, false)
   }
 })
@@ -224,15 +263,15 @@ test('a late reply from a replaced Foamy changes nothing', () => {
 test('a delayed press answer belongs to the visit that pressed', () => {
   const held = []
   const { state, calls, events } = service({}, held)
-  state.refreshLiveActions(); held.shift()(true, '{"10-1":["View"],"10-2":["View"]}')
+  state.refreshLiveActions(); held.shift()(true, JSON.stringify({'10-1': owner('View'), '10-2': owner('View')}))
   const first = { name: 'first' }, second = { name: 'second' }
-  state.pressAction({ key: '10-1' }, 0, first)
+  press(state, '10-1', 0, first)
   assert.equal(state.rowAction.visit, first); assert.equal(state.pressingAction, true)
-  state.pressAction({ key: '10-2' }, 0, second)
-  assert.equal(calls.filter(call => call[1] === 'invokeCenterAction').length, 1, 'the second visit waits')
+  press(state, '10-2', 0, second)
+  assert.equal(calls.filter(call => call[1] === 'invokeCenterActionV2').length, 1, 'the second visit waits')
   held.shift()(true, 'invoked')
   assert.deepEqual(events, [{ completed: first }]); assert.equal(state.rowAction, null)
-  state.pressAction({ key: '10-2' }, 0, second)
+  press(state, '10-2', 0, second)
   held.shift()(true, 'unavailable')
   assert.equal(state.focusError, 'This action is no longer available.'); assert.equal(state.lastActionFeedback.visit, second)
 })
